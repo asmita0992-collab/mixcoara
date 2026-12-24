@@ -947,21 +947,126 @@ def leer_meta_archivo(dav: ClienteWebDAV, llaves: Llaves, id_arch: str) -> float
         return 0.0
 
 
+def _prune_empty_dirs(root: Path) -> None:
+    """Elimina subcarpetas vacías de abajo hacia arriba, incluyendo root si queda vacía."""
+    if not root.is_dir():
+        return
+    for dirpath, _dirnames, _filenames in os.walk(str(root), topdown=False):
+        p = Path(dirpath)
+        try:
+            if not any(p.iterdir()):
+                p.rmdir()
+        except OSError:
+            pass
+
+
+def _leer_uuid_remoto(dav: ClienteWebDAV, rel_c9r: str) -> Optional[str]:
+    datos = dav.get_bytes(rel_c9r)
+    if datos is None:
+        return None
+    val = datos.decode("utf-8", errors="ignore").strip()
+    try:
+        uuid.UUID(val)
+        return val
+    except Exception:
+        return None
+
+
+def _es_carpeta_remota(dav: ClienteWebDAV, uuid_nodo: str) -> bool:
+    entradas = dav.listar_detalle(f"d/{uuid_nodo}")
+    for n, d, _t in entradas:
+        if not d and (n == f"{uuid_nodo}.bin" or n.endswith(".part") or n == "local.gcm"):
+            return False
+    return True
+
+
+def comprobar_existentes_subida(
+    dav: ClienteWebDAV,
+    llaves: Llaves,
+    rutas: List[Path],
+    uuid_dir: Optional[str] = None,
+) -> dict:
+    """Pre-escanea qué archivos/carpetas ya existen en el destino WebDAV."""
+    destino_padre = uuid_dir or llaves.root_uuid
+    existing = []
+    new_files = 0
+    new_bytes = 0
+
+    def _contar_nuevos_en_dir(carpeta: Path):
+        nonlocal new_files, new_bytes
+        try:
+            items = sorted(carpeta.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for e in items:
+            if e.name.startswith(".") or e.is_symlink():
+                continue
+            if e.is_dir():
+                _contar_nuevos_en_dir(e)
+            elif e.is_file():
+                new_files += 1
+                sz = _tam_seguro(e)
+                if sz > 0:
+                    new_bytes += sz
+
+    def _check_item(path: Path, padre_uuid: str, rel_prefix: str = ""):
+        nonlocal new_files, new_bytes
+        if path.name.startswith(".") or path.is_symlink():
+            return
+        rel_path = f"{rel_prefix}/{path.name}" if rel_prefix else path.name
+        nombre_cif = cifrar_nombre(path.name, llaves.siv, padre_uuid)
+        rel_c9r = f"d/{padre_uuid}/{nombre_cif}"
+        if path.is_dir():
+            if dav.existe(rel_c9r):
+                hijo_uuid = _leer_uuid_remoto(dav, rel_c9r)
+                if hijo_uuid and _es_carpeta_remota(dav, hijo_uuid):
+                    try:
+                        hijos = sorted(path.iterdir(), key=lambda p: p.name.lower())
+                    except OSError:
+                        return
+                    for h in hijos:
+                        _check_item(h, hijo_uuid, rel_path)
+                else:
+                    existing.append({
+                        "name": path.name,
+                        "rel_path": rel_path,
+                        "source": str(path),
+                        "is_dir": True,
+                    })
+            else:
+                _contar_nuevos_en_dir(path)
+        elif path.is_file():
+            if dav.existe(rel_c9r):
+                existing.append({
+                    "name": path.name,
+                    "rel_path": rel_path,
+                    "source": str(path),
+                    "is_dir": False,
+                })
+            else:
+                new_files += 1
+                sz = _tam_seguro(path)
+                if sz > 0:
+                    new_bytes += sz
+
+    for ruta in rutas:
+        _check_item(ruta, destino_padre)
+
+    return {"existing": existing, "new_files": new_files, "new_bytes": new_bytes}
+
+
 def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
                   verificar: bool = False, prog: Optional[Progreso] = None,
                   resumen: Optional[dict] = None,
                   uuid_dir: Optional[str] = None,
                   tmp_dir: Optional[Path] = None,
-                  eliminar_origen: bool = False) -> dict:
+                  eliminar_origen: bool = False,
+                  eliminar_omitidos: bool = False) -> dict:
     prog = prog or Progreso()
     t0_prep_init = time.monotonic()
     if not carpeta.is_dir():
         raise ErrorBoveda(f"No es una carpeta válida: {carpeta}")
     destino_padre = uuid_dir or llaves.root_uuid
-    nombre_top = cifrar_nombre(carpeta.name, llaves.siv, destino_padre)
-    if dav.existe(f"d/{destino_padre}/{nombre_top}"):
-        raise ErrorBoveda(f"Ya existe '{carpeta.name}' en la carpeta de destino. "
-                          "Renómbrala o bórrala antes de volver a subirla.")
     prog.sumar_preparacion(time.monotonic() - t0_prep_init)
 
     if resumen is None:
@@ -978,12 +1083,15 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
         "ok": 0,
         "carpetas": 0,
         "fallidos": [],
+        "omitidos": [],
         "verificados": 0,
         "segundos_validacion": 0.0,
         "segundos_preparacion": 0.0,
         "segundos_subida_red": 0.0,
     }
     tmp_dir = tmp_dir or directorio_temporal()
+    subidos_rutas: List[Path] = []
+    omitidos_rutas: List[Path] = []
 
     # Lock para proteger las mutaciones de 'res' desde hilos paralelos.
     _lock = threading.Lock()
@@ -996,10 +1104,21 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
             with _lock:
                 res["fallidos"].append((nombre, str(ex)))
             return None
+        rel_c9r = f"d/{uuid_padre}/{cif}"
+        if dav.existe(rel_c9r):
+            existente = _leer_uuid_remoto(dav, rel_c9r)
+            if existente and _es_carpeta_remota(dav, existente):
+                prog.sumar_preparacion(time.monotonic() - t0_c)
+                prog.carpeta_lista()
+                return existente
+            with _lock:
+                res["omitidos"].append(nombre)
+            prog.carpeta_lista()
+            return None
         hijo = str(uuid.uuid4())
         marca = (hijo + "\n").encode()
         if (dav.mkcol(f"d/{hijo}") and dav.put_bytes(f"d/{hijo}/dir.c9r", marca)
-                and dav.put_bytes(f"d/{uuid_padre}/{cif}", marca)):
+                and dav.put_bytes(rel_c9r, marca)):
             dt_c = time.monotonic() - t0_c
             prog.sumar_preparacion(dt_c)
             with _lock:
@@ -1012,11 +1131,12 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
         reg.error("subida_carpeta_nube_fallo", carpeta=nombre, ultima_causa=getattr(dav, "ultimo_error", ""))
         return None
 
-    def _subir_archivo(ruta: Path, uuid_dir: str):
+    def _subir_archivo(ruta: Path, uuid_dir: str, rel_label: str = ""):
         id_arch = str(uuid.uuid4())
         mtime_archivo = fechas.obtener_fecha_archivo(ruta)
         motivo = None
         logrado = False
+        omitido = False
         t_prep_arch = 0.0
         t_red_arch = 0.0
         try:
@@ -1025,6 +1145,15 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
                 nombre_cif = cifrar_nombre(ruta.name, llaves.siv, uuid_dir)
             except ErrorBoveda as ex:
                 motivo = str(ex)
+                return
+
+            if dav.existe(f"d/{uuid_dir}/{nombre_cif}"):
+                omitido = True
+                etiqueta = rel_label or ruta.name
+                with _lock:
+                    res["omitidos"].append(etiqueta)
+                    omitidos_rutas.append(ruta)
+                reg.info("subida_archivo_omitido", archivo=ruta, etiqueta=etiqueta)
                 return
 
             tam_archivo = _tam_seguro(ruta)
@@ -1160,10 +1289,13 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
             with _lock:
                 res["ok"] += 1
                 res["segundos_subida_red"] += t_red_arch
+                subidos_rutas.append(ruta)
             logrado = True
 
         finally:
-            if motivo:
+            if omitido:
+                pass
+            elif motivo:
                 with _lock:
                     res["fallidos"].append((str(ruta), motivo))
                 reg.error("subida_archivo_fallo", archivo=ruta, motivo=motivo, id=id_arch,
@@ -1186,35 +1318,46 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
                           segundos_subida_exclusiva=round(t_red_arch, 2))
             prog.archivo_listo()
 
-    def _procesar(ruta_dir: Path, uuid_dir: str, executor: ThreadPoolExecutor, futures: list):
+    def _procesar(ruta_dir: Path, uuid_dir: str, executor: ThreadPoolExecutor, futures: list, rel_prefix: str = ""):
         """Crea carpetas en orden (secuencial) y envía archivos al pool."""
         for e in sorted(ruta_dir.iterdir(), key=lambda p: p.name.lower()):
             if e.name.startswith(".") or e.is_symlink():
                 continue
+            rel_e = f"{rel_prefix}/{e.name}" if rel_prefix else e.name
             if e.is_dir():
                 hijo = _nueva_carpeta(uuid_dir, e.name)
                 if hijo:
-                    _procesar(e, hijo, executor, futures)
+                    _procesar(e, hijo, executor, futures, rel_e)
             elif e.is_file():
-                futures.append(executor.submit(_subir_archivo, e, uuid_dir))
+                futures.append(executor.submit(_subir_archivo, e, uuid_dir, rel_e))
 
     top = _nueva_carpeta(destino_padre, carpeta.name)
     if top:
         futures = []
         with ThreadPoolExecutor(max_workers=WORKERS_SUBIDA) as executor:
-            _procesar(carpeta, top, executor, futures)
+            _procesar(carpeta, top, executor, futures, carpeta.name)
         # El bloque 'with' espera a que todos los futuros terminen antes de continuar.
 
     prog.poner("", "")
     prog.refrescar(True)
-    if eliminar_origen and not res["fallidos"] and res["ok"] > 0:
-        try:
-            _eliminar_origen_seguro(carpeta)
-            res["origen_eliminado"] = True
-            reg.info("subida_origen_eliminado", origen=str(carpeta))
-        except Exception as ex:
-            res["fallidos"].append((str(carpeta), f"No se pudo eliminar carpeta original: {ex}"))
-            reg.aviso("subida_origen_no_eliminado", origen=str(carpeta), causa=str(ex))
+    if eliminar_origen and not res["fallidos"]:
+        tiene_omitidos_conservados = bool(omitidos_rutas) and not bool(eliminar_omitidos)
+        if not tiene_omitidos_conservados and (res["ok"] > 0 or (omitidos_rutas and eliminar_omitidos)):
+            try:
+                _eliminar_origen_seguro(carpeta)
+                res["origen_eliminado"] = True
+                reg.info("subida_origen_eliminado", origen=str(carpeta))
+            except Exception as ex:
+                res["fallidos"].append((str(carpeta), f"No se pudo eliminar carpeta original: {ex}"))
+                reg.aviso("subida_origen_no_eliminado", origen=str(carpeta), causa=str(ex))
+        elif subidos_rutas:
+            for r_ok in subidos_rutas:
+                try:
+                    _eliminar_origen_seguro(r_ok)
+                    reg.info("subida_origen_eliminado", origen=str(r_ok))
+                except Exception as ex:
+                    res["fallidos"].append((str(r_ok), f"No se pudo eliminar original: {ex}"))
+            _prune_empty_dirs(carpeta)
     res["bytes"] = prog.bytes_hechos
     t_subida_exclusiva = prog.transcurrido_subida()
     if t_subida_exclusiva <= 0:
@@ -1240,7 +1383,8 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
                   verificar: bool = False, prog: Optional[Progreso] = None,
                   uuid_dir: Optional[str] = None,
                   tmp_dir: Optional[Path] = None,
-                  eliminar_origen: bool = False) -> dict:
+                  eliminar_origen: bool = False,
+                  eliminar_omitidos: bool = False) -> dict:
     """Sube UN archivo suelto a la raíz de la bóveda usando multipart en RAM."""
     prog = prog or Progreso()
     t0_prep = time.monotonic()
@@ -1250,7 +1394,31 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
     destino_dir = uuid_dir or llaves.root_uuid
     nombre_cif = cifrar_nombre(ruta.name, llaves.siv, destino_dir)
     if dav.existe(f"d/{destino_dir}/{nombre_cif}"):
-        raise ErrorBoveda(f"Ya existe '{ruta.name}' en la carpeta de destino.")
+        res_om = {
+            "ok": 0,
+            "verificados": 0,
+            "fallidos": [],
+            "omitidos": [ruta.name],
+            "bytes": 0,
+            "segundos": 0.001,
+            "vel_media": 0.0,
+            "segundos_validacion": 0.0,
+            "segundos_preparacion": round(time.monotonic() - t0_prep, 2),
+            "segundos_subida_red": 0.0,
+        }
+        reg.info("subida_archivo_omitido", archivo=ruta, etiqueta=ruta.name)
+        if eliminar_origen and eliminar_omitidos:
+            try:
+                _eliminar_origen_seguro(ruta)
+                res_om["origen_eliminado"] = True
+                reg.info("subida_origen_eliminado", origen=str(ruta))
+            except Exception as ex:
+                res_om["fallidos"].append((str(ruta), f"Omitido por ya existir, pero no se pudo eliminar el original: {ex}"))
+        prog.iniciar("Subiendo", 1, 0, 0)
+        prog.archivo_listo()
+        prog.poner("", "")
+        prog.refrescar(True)
+        return res_om
 
     tam_archivo = _tam_seguro(ruta)
     mtime_archivo = fechas.obtener_fecha_archivo(ruta)
@@ -1263,6 +1431,7 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
         "ok": 0,
         "verificados": 0,
         "fallidos": [],
+        "omitidos": [],
         "segundos_validacion": 0.0,
         "segundos_preparacion": 0.0,
         "segundos_subida_red": 0.0,
@@ -1445,7 +1614,8 @@ def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
                    verificar: bool = False, prog: Optional[Progreso] = None,
                    uuid_dir: Optional[str] = None,
                    tmp_dir: Optional[Path] = None,
-                   eliminar_origen: bool = False) -> dict:
+                   eliminar_origen: bool = False,
+                   eliminar_omitidos: bool = False) -> dict:
     """Sube VARIOS archivos sueltos a la carpeta indicada usando multipart en RAM."""
     prog = prog or Progreso()
     t0_prep = time.monotonic()
@@ -1474,6 +1644,7 @@ def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
         "carpetas": 0,
         "verificados": 0,
         "fallidos": [],
+        "omitidos": [],
         "segundos_validacion": 0.0,
         "segundos_preparacion": 0.0,
         "segundos_subida_red": 0.0,
@@ -1485,7 +1656,14 @@ def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
         prog.refrescar(True)
         nombre_cif = cifrar_nombre(ruta.name, llaves.siv, destino_dir)
         if dav.existe(f"d/{destino_dir}/{nombre_cif}"):
-            res["fallidos"].append((str(ruta), f"Ya existe '{ruta.name}' en la carpeta de destino."))
+            res["omitidos"].append(ruta.name)
+            reg.info("subida_archivo_omitido", archivo=ruta, etiqueta=ruta.name)
+            if eliminar_origen and eliminar_omitidos:
+                try:
+                    _eliminar_origen_seguro(ruta)
+                    reg.info("subida_origen_eliminado", origen=str(ruta))
+                except Exception as ex:
+                    res["fallidos"].append((str(ruta), f"Omitido por ya existir, pero no se pudo eliminar el original: {ex}"))
             prog.archivo_listo()
             prog.refrescar(True)
             continue
@@ -1810,10 +1988,10 @@ def planificar_restauracion(dav: ClienteWebDAV, llaves: Llaves, prog: Progreso):
                 continue
             hijo_entradas = dav.listar_detalle(f"d/{uuid_hijo}")
 
-            # Sumar tamaños del legado y de multipart
+            # Sumar tamaños del legado, multipart y local.gcm (integrado sin recifrar)
             tam = None
             for n, d, t in hijo_entradas:
-                if (n == f"{uuid_hijo}.bin" or n.endswith(".part")) and not d:
+                if (n == f"{uuid_hijo}.bin" or n.endswith(".part") or n == "local.gcm") and not d:
                     tam = (tam or 0) + t
 
             rel_hijo = rel / sanitizar_nombre_local(nombre)
@@ -1850,8 +2028,18 @@ def restaurar(dav: ClienteWebDAV, llaves: Llaves, destino: Path,
         prog.poner("descargando", rel.name)
         entradas = dav.listar_detalle(f"d/{uuid_h}")
         partes = sorted([n for n, d, t in entradas if n.endswith(".part") and not d])
+        es_local_integrado = any(n == "local.gcm" and not d for n, d, _t in entradas)
 
-        if partes:
+        if es_local_integrado:
+            causa = descifrar_local_en_nube(dav, llaves, uuid_h, destino / rel, tmp_dir, prog)
+            if causa:
+                res["errores"].append((str(rel), causa))
+            else:
+                mtime_meta = leer_meta_archivo(dav, llaves, uuid_h)
+                if mtime_meta > 0:
+                    fechas.preservar_fechas(mtime_meta, destino / rel)
+                res["archivos"] += 1
+        elif partes:
             try:
                 destino_arch = destino / rel
                 destino_arch.parent.mkdir(parents=True, exist_ok=True)
@@ -1921,18 +2109,379 @@ def restaurar(dav: ClienteWebDAV, llaves: Llaves, destino: Path,
 
     prog.poner("", "")
     prog.refrescar(True)
-    if eliminar_origen and not res["fallidos"] and res["ok"] > 0:
-        try:
-            _eliminar_origen_seguro(carpeta)
-            res["origen_eliminado"] = True
-            reg.info("subida_origen_eliminado", origen=str(carpeta))
-        except Exception as ex:
-            res["fallidos"].append((str(carpeta), f"No se pudo eliminar carpeta original: {ex}"))
-            reg.aviso("subida_origen_no_eliminado", origen=str(carpeta), causa=str(ex))
     res["bytes"] = prog.bytes_hechos
     res["segundos"] = prog.transcurrido()
     res["segundos_preparacion"] = round(prog.segundos_preparacion, 2)
     res["vel_media"] = prog.velocidad_media()
+    return res
+
+
+# ===========================================================================
+# Envío de bóveda local a la nube SIN volver a cifrar los archivos
+# ===========================================================================
+def descifrar_local_en_nube(
+    dav: ClienteWebDAV,
+    llaves: Llaves,
+    uuid_h: str,
+    destino: Path,
+    tmp_dir: Path,
+    prog: Optional[Progreso] = None,
+) -> Optional[str]:
+    """Descarga y descifra un archivo local.gcm integrado en la bóveda WebDAV."""
+    tmp_blob = tmp_dir / f"desc_{uuid_h}_local.gcm"
+    tmp_out = destino.with_name(destino.name + ".parcial")
+    try:
+        key_blob = dav.get_bytes(f"d/{uuid_h}/local.key.gcm")
+        if not key_blob or len(key_blob) < GCM_NONCE_SIZE + GCM_TAG_SIZE:
+            return "falta local.key.gcm o está incompleto"
+        nonce_k = key_blob[:GCM_NONCE_SIZE]
+        ct_k = key_blob[GCM_NONCE_SIZE:-GCM_TAG_SIZE]
+        tag_k = key_blob[-GCM_TAG_SIZE:]
+        ck = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce_k)
+        ck.update(f"{uuid_h}:localkey".encode("utf-8"))
+        meta = json.loads(ck.decrypt_and_verify(ct_k, tag_k).decode("utf-8"))
+        local_key = base64.b64decode(meta["key"])
+        local_vid = str(meta["vid"])
+        local_id = str(meta["local_id"])
+        fmt = str(meta.get("format") or "MIXCOARA-DIRECTORY-1")
+
+        if not dav.get_a_archivo(f"d/{uuid_h}/local.gcm", tmp_blob, prog):
+            return "no se pudo descargar local.gcm" + _detalle(dav)
+
+        tam = tmp_blob.stat().st_size
+        if tam < GCM_NONCE_SIZE + GCM_TAG_SIZE:
+            return "archivo local.gcm incompleto"
+        t0 = time.monotonic()
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_blob, "rb") as fi:
+            nonce = fi.read(GCM_NONCE_SIZE)
+            fi.seek(tam - GCM_TAG_SIZE)
+            tag = fi.read(GCM_TAG_SIZE)
+            fi.seek(GCM_NONCE_SIZE)
+            c = AES.new(local_key, AES.MODE_GCM, nonce=nonce)
+            c.update(f"{fmt}:{local_vid}:file:{local_id}".encode("utf-8"))
+            restante = tam - GCM_NONCE_SIZE - GCM_TAG_SIZE
+            with open(tmp_out, "wb") as fo:
+                while restante > 0:
+                    bloque = fi.read(min(CHUNK_SIZE, restante))
+                    if not bloque:
+                        break
+                    fo.write(c.decrypt(bloque))
+                    restante -= len(bloque)
+            c.verify(tag)
+        os.replace(tmp_out, destino)
+        if prog:
+            prog.sumar_preparacion(time.monotonic() - t0)
+        return None
+    except Exception as ex:
+        tmp_out.unlink(missing_ok=True)
+        return f"error descifrando local.gcm ({ex})"
+    finally:
+        tmp_blob.unlink(missing_ok=True)
+
+
+def subir_boveda_local_raw(
+    dav: ClienteWebDAV,
+    local_vault_path: Path,
+    prog: Optional[Progreso] = None,
+) -> dict:
+    """Sube una bóveda local MIXCOARA-DIRECTORY-1 tal cual a WebDAV SIN recifrar.
+
+    Omite los blobs d/*.gcm que ya existan en el servidor con el mismo tamaño,
+    y actualiza los metadatos (.mixcoara/metadata.enc e index.gcm) al final.
+    """
+    prog = prog or Progreso()
+    vault_dir = Path(local_vault_path).expanduser().resolve(strict=True)
+    if not vault_dir.is_dir():
+        raise ErrorBoveda(f"No es una bóveda local válida: {vault_dir}")
+
+    meta_file = vault_dir / ".mixcoara" / "metadata.enc"
+    legacy_file = vault_dir / "mixcoara.local.json"
+    index_file = vault_dir / "index.gcm"
+    data_dir = vault_dir / "d"
+    if not index_file.is_file() or not (meta_file.is_file() or legacy_file.is_file()):
+        raise ErrorBoveda("La carpeta seleccionada no contiene una bóveda local válida de Mixcoara.")
+
+    blobs: List[Path] = []
+    if data_dir.is_dir():
+        blobs = sorted([p for p in data_dir.iterdir() if p.is_file() and p.name.endswith(".gcm")], key=lambda p: p.name)
+
+    prog.iniciar("Preparando subida directa", len(blobs) + 2, 2, 0)
+    prog.poner("verificando servidor", dav.carpeta)
+
+    if not dav.asegurar("d"):
+        raise ErrorBoveda("No se pudo crear la carpeta de destino en WebDAV" + _detalle(dav))
+    if meta_file.is_file() and not dav.asegurar(".mixcoara"):
+        raise ErrorBoveda("No se pudo crear .mixcoara en WebDAV" + _detalle(dav))
+
+    # Consultar una sola vez qué blobs ya están en la nube para omitirlos (sincronización incremental).
+    remotos_d = {n: t for n, es_dir, t in dav.listar_detalle("d") if not es_dir}
+
+    a_subir: List[Tuple[str, Path, int]] = []
+    omitidos: List[str] = []
+    for b in blobs:
+        tam = _tam_seguro(b)
+        if b.name in remotos_d and remotos_d[b.name] == tam:
+            omitidos.append(b.name)
+        else:
+            a_subir.append((f"d/{b.name}", b, max(0, tam)))
+
+    if meta_file.is_file():
+        a_subir.append((".mixcoara/metadata.enc", meta_file, max(0, _tam_seguro(meta_file))))
+    elif legacy_file.is_file():
+        a_subir.append(("mixcoara.local.json", legacy_file, max(0, _tam_seguro(legacy_file))))
+    a_subir.append(("index.gcm", index_file, max(0, _tam_seguro(index_file))))
+
+    total_bytes = sum(t for _, _, t in a_subir)
+    prog.iniciar("Enviando bóveda local (sin recifrar)", len(a_subir) + len(omitidos), 2, total_bytes)
+    for _ in omitidos:
+        prog.archivo_listo()
+
+    res = {
+        "ok": 0,
+        "carpetas": 2,
+        "omitidos": omitidos,
+        "fallidos": [],
+        "bytes": 0,
+        "segundos": 0.001,
+        "vel_media": 0.0,
+        "destino": dav.carpeta,
+    }
+    _lock = threading.Lock()
+
+    # Primero subir blobs d/*.gcm en paralelo (sin recifrar)
+    blobs_pendientes = [(rel, p, t) for rel, p, t in a_subir if rel.startswith("d/")]
+    meta_pendientes = [(rel, p, t) for rel, p, t in a_subir if not rel.startswith("d/")]
+
+    def _enviar_uno(rel: str, ruta: Path):
+        prog.poner("enviando sin recifrar", ruta.name)
+        ok = dav.put_archivo(rel, ruta, prog)
+        with _lock:
+            if ok:
+                res["ok"] += 1
+            else:
+                res["fallidos"].append((ruta.name, "no se pudo subir" + _detalle(dav)))
+        prog.archivo_listo()
+
+    if blobs_pendientes:
+        with ThreadPoolExecutor(max_workers=WORKERS_SUBIDA) as ex:
+            futs = [ex.submit(_enviar_uno, rel, p) for rel, p, _ in blobs_pendientes]
+            for fut in futs:
+                fut.result()
+
+    # Subir metadata e index al final solo si los blobs no fallaron
+    if not res["fallidos"]:
+        for rel, p, _ in meta_pendientes:
+            _enviar_uno(rel, p)
+
+    prog.poner("", "")
+    prog.refrescar(True)
+    res["bytes"] = prog.bytes_hechos
+    res["segundos"] = max(0.001, prog.transcurrido())
+    res["vel_media"] = res["bytes"] / res["segundos"]
+    reg.info(
+        "subida_boveda_local_raw_fin",
+        origen=str(vault_dir),
+        destino=dav.carpeta,
+        ok=res["ok"],
+        omitidos=len(omitidos),
+        fallidos=len(res["fallidos"]),
+        bytes=res["bytes"],
+    )
+    return res
+
+
+def integrar_boveda_local_en_nube(
+    dav: ClienteWebDAV,
+    llaves: Llaves,
+    local_path: Path,
+    local_key: bytes,
+    local_vid: str,
+    nodes: list,
+    target_dir_id: Optional[str] = None,
+    root_folder_name: Optional[str] = None,
+    prog: Optional[Progreso] = None,
+) -> dict:
+    """Integra los archivos ya cifrados de una bóveda local en la bóveda WebDAV SIN recifrar.
+
+    Cada archivo se sube como d/<uuid>/local.gcm junto con d/<uuid>/local.key.gcm
+    (que envuelve la llave local con llaves.gcm de WebDAV).
+    """
+    prog = prog or Progreso()
+    vault_dir = Path(local_path).expanduser().resolve(strict=True)
+    destino_padre = target_dir_id or llaves.root_uuid
+    nombre_raiz = (root_folder_name or vault_dir.name or "BovedaLocal").strip()
+    if not _nombre_seguro(nombre_raiz):
+        raise ErrorBoveda("Nombre de carpeta destino no válido.")
+
+    archivos_nodos = [n for n in nodes if not n.get("dir")]
+    carpetas_nodos = [n for n in nodes if n.get("dir")]
+    total_bytes = 0
+    for n in archivos_nodos:
+        blob = vault_dir / "d" / (n["id"] + ".gcm")
+        if blob.is_file():
+            total_bytes += max(0, _tam_seguro(blob))
+
+    prog.iniciar("Integrando bóveda local (sin recifrar)", len(archivos_nodos), len(carpetas_nodos) + 1, total_bytes)
+    res = {
+        "ok": 0,
+        "carpetas": 0,
+        "omitidos": [],
+        "fallidos": [],
+        "bytes": 0,
+        "segundos": 0.001,
+        "vel_media": 0.0,
+    }
+    _lock = threading.Lock()
+    local_key_b64 = base64.b64encode(local_key).decode("ascii")
+
+    def _obtener_o_crear_dir(uuid_padre: str, nombre: str) -> Optional[str]:
+        try:
+            cif = cifrar_nombre(nombre, llaves.siv, uuid_padre)
+        except ErrorBoveda as ex:
+            with _lock:
+                res["fallidos"].append((nombre, str(ex)))
+            return None
+        rel_c9r = f"d/{uuid_padre}/{cif}"
+        if dav.existe(rel_c9r):
+            existente = _leer_uuid_remoto(dav, rel_c9r)
+            if existente and _es_carpeta_remota(dav, existente):
+                prog.carpeta_lista()
+                return existente
+            with _lock:
+                res["omitidos"].append(nombre)
+            prog.carpeta_lista()
+            return None
+        hijo = str(uuid.uuid4())
+        marca = (hijo + "\n").encode()
+        if dav.mkcol(f"d/{hijo}") and dav.put_bytes(f"d/{hijo}/dir.c9r", marca) and dav.put_bytes(rel_c9r, marca):
+            with _lock:
+                res["carpetas"] += 1
+            prog.carpeta_lista()
+            return hijo
+        dav.borrar(f"d/{hijo}")
+        with _lock:
+            res["fallidos"].append((nombre, "no se pudo crear carpeta en la nube" + _detalle(dav)))
+        return None
+
+    top_uuid = _obtener_o_crear_dir(destino_padre, nombre_raiz)
+    if not top_uuid:
+        prog.poner("", "")
+        prog.refrescar(True)
+        return res
+
+    # Mapear cada carpeta local -> UUID en WebDAV en orden topológico (padres antes que hijos)
+    dir_map: dict = {"": top_uuid}
+    pendientes_dirs = list(carpetas_nodos)
+    progreso_topo = True
+    while pendientes_dirs and progreso_topo:
+        progreso_topo = False
+        siguientes = []
+        for dnode in pendientes_dirs:
+            p_local = dnode.get("parent") or ""
+            if p_local in dir_map:
+                remoto_id = _obtener_o_crear_dir(dir_map[p_local], str(dnode["name"]))
+                if remoto_id:
+                    dir_map[dnode["id"]] = remoto_id
+                progreso_topo = True
+            else:
+                siguientes.append(dnode)
+        pendientes_dirs = siguientes
+
+    def _integrar_archivo(node: dict):
+        p_local = node.get("parent") or ""
+        uuid_dir = dir_map.get(p_local)
+        nombre = str(node["name"])
+        if not uuid_dir:
+            with _lock:
+                res["fallidos"].append((nombre, "carpeta padre no creada en WebDAV"))
+            prog.archivo_listo()
+            return
+        blob_path = vault_dir / "d" / (node["id"] + ".gcm")
+        if not blob_path.is_file():
+            with _lock:
+                res["fallidos"].append((nombre, "falta el archivo cifrado local (.gcm)"))
+            prog.archivo_listo()
+            return
+
+        try:
+            nombre_cif = cifrar_nombre(nombre, llaves.siv, uuid_dir)
+        except ErrorBoveda as ex:
+            with _lock:
+                res["fallidos"].append((nombre, str(ex)))
+            prog.archivo_listo()
+            return
+
+        if dav.existe(f"d/{uuid_dir}/{nombre_cif}"):
+            with _lock:
+                res["omitidos"].append(nombre)
+            prog.archivo_listo()
+            return
+
+        id_arch = str(uuid.uuid4())
+        prog.poner("enviando sin recifrar", nombre)
+        try:
+            if not dav.mkcol(f"d/{id_arch}") or not dav.put_bytes(f"d/{id_arch}/dir.c9r", (id_arch + "\n").encode()):
+                dav.borrar(f"d/{id_arch}")
+                with _lock:
+                    res["fallidos"].append((nombre, "no se pudo crear nodo de archivo" + _detalle(dav)))
+                return
+            if not dav.put_archivo(f"d/{id_arch}/local.gcm", blob_path, prog):
+                dav.borrar(f"d/{id_arch}")
+                with _lock:
+                    res["fallidos"].append((nombre, "no se pudo subir local.gcm" + _detalle(dav)))
+                return
+            # Envolver la llave local con llaves.gcm de WebDAV
+            meta_payload = json.dumps({
+                "format": "MIXCOARA-DIRECTORY-1",
+                "vid": local_vid,
+                "local_id": str(node["id"]),
+                "key": local_key_b64,
+                "size": int(node.get("size") or 0),
+            }, separators=(",", ":")).encode("utf-8")
+            nonce_k = get_random_bytes(GCM_NONCE_SIZE)
+            ck = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce_k)
+            ck.update(f"{id_arch}:localkey".encode("utf-8"))
+            ct_k, tag_k = ck.encrypt_and_digest(meta_payload)
+            if not dav.put_bytes(f"d/{id_arch}/local.key.gcm", nonce_k + ct_k + tag_k):
+                dav.borrar(f"d/{id_arch}")
+                with _lock:
+                    res["fallidos"].append((nombre, "no se pudo guardar local.key.gcm" + _detalle(dav)))
+                return
+            mtime_val = float(node.get("mtime") or 0.0)
+            if mtime_val > 0:
+                subir_meta_archivo(dav, llaves, id_arch, mtime_val)
+            if not dav.put_bytes(f"d/{uuid_dir}/{nombre_cif}", (id_arch + "\n").encode()):
+                dav.borrar(f"d/{id_arch}")
+                with _lock:
+                    res["fallidos"].append((nombre, "no se pudo registrar el nombre" + _detalle(dav)))
+                return
+            with _lock:
+                res["ok"] += 1
+        finally:
+            prog.archivo_listo()
+
+    if archivos_nodos:
+        with ThreadPoolExecutor(max_workers=WORKERS_SUBIDA) as ex:
+            futs = [ex.submit(_integrar_archivo, n) for n in archivos_nodos]
+            for fut in futs:
+                fut.result()
+
+    prog.poner("", "")
+    prog.refrescar(True)
+    res["bytes"] = prog.bytes_hechos
+    res["segundos"] = max(0.001, prog.transcurrido())
+    res["vel_media"] = res["bytes"] / res["segundos"]
+    reg.info(
+        "integrar_boveda_local_fin",
+        origen=str(vault_dir),
+        carpeta_nube=nombre_raiz,
+        ok=res["ok"],
+        carpetas=res["carpetas"],
+        omitidos=len(res["omitidos"]),
+        fallidos=len(res["fallidos"]),
+        bytes=res["bytes"],
+    )
     return res
 
 

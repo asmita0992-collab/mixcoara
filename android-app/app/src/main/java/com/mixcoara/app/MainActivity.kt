@@ -293,7 +293,24 @@ private fun MixcoaraEntry(activity: FragmentActivity) {
                         if (cloudState.sessionId != null) {
                             { LocalVaultScreen(onEncrypt = cloud::encryptLocal, onDecrypt = cloud::decryptLocal) }
                         } else null
-                    LocalDirectoryScreen(activity, onExit = ::goHome, legacyContent = compatibility)
+                    cloudState.activeProgress?.let { progress ->
+                        TransferProgressDialog(
+                            progress = progress,
+                            onCancel = cloud::cancelActiveOperation,
+                        )
+                    }
+                    cloudState.transferSummary?.let { summary ->
+                        TransferSummaryDialog(
+                            summary = summary,
+                            onDismiss = cloud::dismissTransferSummary,
+                        )
+                    }
+                    LocalDirectoryScreen(
+                        activity,
+                        onExit = ::goHome,
+                        legacyContent = compatibility,
+                        cloudViewModel = cloud,
+                    )
                 }
                 AppTab.CONFIGURACION -> ConfiguracionScreen(activity, cloud, onEditarConexion = {
                     cloud.editConnection()
@@ -541,6 +558,71 @@ private fun MixcoaraApp(activity: FragmentActivity, viewModel: MixcoaraViewModel
         TransferSummaryDialog(
             summary = summary,
             onDismiss = viewModel::dismissTransferSummary,
+        )
+    }
+
+    state.duplicatePrompt?.let { prompt ->
+        val hasWork = prompt.newFiles > 0 || prompt.deleteSource
+        AlertDialog(
+            onDismissRequest = viewModel::dismissDuplicatePrompt,
+            title = { Text("${prompt.existingNames.size} elemento(s) ya existen") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        buildString {
+                            if (prompt.newFiles > 0) {
+                                append("Los siguientes elementos ya existen y se omitirán (no se sobrescriben). ")
+                                append("Se procesarán los ${prompt.newFiles} archivo(s) nuevos restantes.")
+                            } else {
+                                append("Todos los elementos seleccionados ya existen en el destino y serán omitidos.")
+                            }
+                            if (prompt.deleteSource) {
+                                append("\n\nTienes marcada la opción de destruir originales. ¿También deseas destruir los originales de los elementos que ya existen?")
+                            }
+                        },
+                    )
+                    prompt.existingNames.take(8).forEach { name ->
+                        Text("• $name", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (prompt.existingNames.size > 8) {
+                        Text("… y ${prompt.existingNames.size - 8} más", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                if (!hasWork) {
+                    Button(onClick = viewModel::dismissDuplicatePrompt) { Text("Entendido") }
+                } else if (prompt.deleteSource) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (prompt.newFiles > 0) {
+                            OutlinedButton(onClick = {
+                                val cb = prompt.onProceed
+                                viewModel.dismissDuplicatePrompt()
+                                cb(false)
+                            }) { Text("Sin destruirlos") }
+                        }
+                        Button(
+                            onClick = {
+                                val cb = prompt.onProceed
+                                viewModel.dismissDuplicatePrompt()
+                                cb(true)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        ) { Text("Destruir existentes") }
+                    }
+                } else {
+                    Button(onClick = {
+                        val cb = prompt.onProceed
+                        viewModel.dismissDuplicatePrompt()
+                        cb(false)
+                    }) { Text("Continuar (omitir)") }
+                }
+            },
+            dismissButton = {
+                if (hasWork) {
+                    TextButton(onClick = viewModel::dismissDuplicatePrompt) { Text("Cancelar") }
+                }
+            },
         )
     }
 
@@ -1489,6 +1571,15 @@ private fun TransferSummaryDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Elementos procesados: ${summary.filesCount} archivos" + if (summary.foldersCount > 0) ", ${summary.foldersCount} carpetas" else "")
+                if (summary.skipped.isNotEmpty()) {
+                    Text("Omitidos (ya existían): ${summary.skipped.size}", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    summary.skipped.take(5).forEach { item ->
+                        Text("• $item", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (summary.skipped.size > 5) {
+                        Text("… y ${summary.skipped.size - 5} más", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 if (summary.bytesCount > 0) {
                     Text("Volumen transferido: ${formatBytes(summary.bytesCount)}")
                 }

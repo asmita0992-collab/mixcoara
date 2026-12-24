@@ -59,9 +59,7 @@ def _tam_logico_archivo(dav: ClienteWebDAV, uuid_arch: str) -> int:
     for nombre, es_dir, tam in dav.listar_detalle(f"d/{uuid_arch}"):
         if es_dir:
             continue
-        if nombre.endswith(".part"):
-            total += max(0, tam - mn.GCM_NONCE_SIZE - mn.GCM_TAG_SIZE)
-        elif nombre == f"{uuid_arch}.bin":
+        if nombre.endswith(".part") or nombre == f"{uuid_arch}.bin" or nombre == "local.gcm":
             total += max(0, tam - mn.GCM_NONCE_SIZE - mn.GCM_TAG_SIZE)
     return total
 
@@ -94,8 +92,7 @@ def _recorrer(dav: ClienteWebDAV, llaves: Llaves, uuid_dir: str,
             continue
         ruta = (prefijo.rstrip("/") + "/" + nombre).lstrip("/")
         hijos = dav.listar_detalle(f"d/{uuid_hijo}")
-        es_archivo = any(n == f"{uuid_hijo}.bin" and not d for n, d, _ in hijos) or \
-                     any(n.endswith(".part") and not d for n, d, _ in hijos)
+        es_archivo = any((n == f"{uuid_hijo}.bin" or n.endswith(".part") or n == "local.gcm") and not d for n, d, _ in hijos)
         if es_archivo:
             salida.append((uuid_hijo, "file", _tam_logico_archivo(dav, uuid_hijo), ruta))
         else:

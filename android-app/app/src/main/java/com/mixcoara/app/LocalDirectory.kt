@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
@@ -59,6 +60,12 @@ data class DirectoryItem(
     val mtime: Double = 0.0,
     val relPath: String = "",
 )
+data class LocalDuplicatePrompt(
+    val existingNames: List<String>,
+    val newFiles: Int,
+    val deleteSource: Boolean,
+    val sourcePath: String,
+)
 data class LocalDirectoryState(
     val session: String = "", val path: String = "", val parent: String = "",
     val crumbs: List<Pair<String, String>> = emptyList(), val entries: List<DirectoryItem> = emptyList(),
@@ -66,6 +73,7 @@ data class LocalDirectoryState(
     val busy: Boolean = false, val message: String = "", val error: String = "", val recovery: String = "",
     val phase: String = "", val current: String = "", val done: Long = 0, val total: Long = 0,
     val biometric: Boolean = false,
+    val duplicatePrompt: LocalDuplicatePrompt? = null,
 )
 
 class LocalDirectoryViewModel(application: Application) : AndroidViewModel(application) {
@@ -294,10 +302,59 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
         if (mutable.value.busy || mutable.value.session.isBlank()) return
         viewModelScope.launch { runCatching { readEntries() }.onFailure { reportError(it.message ?: "No se pudo leer el directorio.") } }
     }
-    fun importPath(path: String, deleteSource: Boolean = false) { transfer("import", path, "", "", deleteSource) }
-    fun importFile(path: String, deleteSource: Boolean = false) { transfer("import", path, "", "", deleteSource) }
-    fun export(item: DirectoryItem, directory: String) { transfer("export", "", item.id, directory, false) }
-    private fun transfer(kind: String, source: String, entry: String, output: String, deleteSource: Boolean = false) {
+    fun dismissDuplicatePrompt() { mutable.update { it.copy(duplicatePrompt = null) } }
+    fun confirmDuplicateImport(deleteSkipped: Boolean) {
+        val prompt = mutable.value.duplicatePrompt ?: return
+        mutable.update { it.copy(duplicatePrompt = null) }
+        transfer("import", prompt.sourcePath, "", "", prompt.deleteSource, deleteSkipped)
+    }
+    fun importPath(path: String, deleteSource: Boolean = false) { checkAndImport(path, deleteSource) }
+    fun importFile(path: String, deleteSource: Boolean = false) { checkAndImport(path, deleteSource) }
+    private fun checkAndImport(path: String, deleteSource: Boolean) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        mutable.update { it.copy(busy = true, error = "", message = "", phase = "Revisando existentes", current = "") }
+        viewModelScope.launch {
+            try {
+                val data = withContext(Dispatchers.IO) {
+                    call(
+                        "check_import",
+                        JSONObject().put("sid", current.session).put("source", path.trim()).put("parent", current.parent),
+                    )
+                }
+                val arr = data.optJSONArray("existing")
+                val names = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i)
+                            val label = o?.optString("rel_path")?.ifBlank { o.optString("name") }.orEmpty()
+                            if (label.isNotBlank()) add(label)
+                        }
+                    }
+                }
+                val newFiles = data.optInt("new_files", 0)
+                mutable.update { it.copy(busy = false, phase = "", current = "") }
+                if (names.isEmpty()) {
+                    transfer("import", path, "", "", deleteSource, false)
+                } else {
+                    mutable.update {
+                        it.copy(
+                            duplicatePrompt = LocalDuplicatePrompt(
+                                existingNames = names,
+                                newFiles = newFiles,
+                                deleteSource = deleteSource,
+                                sourcePath = path,
+                            ),
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                mutable.update { it.copy(busy = false, phase = "", current = "", error = e.message ?: "No se pudo revisar el origen.") }
+            }
+        }
+    }
+    fun export(item: DirectoryItem, directory: String) { transfer("export", "", item.id, directory, false, false) }
+    private fun transfer(kind: String, source: String, entry: String, output: String, deleteSource: Boolean = false, deleteSkipped: Boolean = false) {
         val current = mutable.value
         if (current.busy || current.session.isBlank()) return
         mutable.update { it.copy(busy = true, error = "", message = "", phase = "Preparando", done = 0, total = 0) }
@@ -307,7 +364,7 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
                 MixcoaraForegroundService.update(getApplication(), "Bóveda local", "Preparando operación", -1)
                 val start = withContext(Dispatchers.IO) { call("start", JSONObject().put("sid", current.session).put("kind", kind)
                     .put("source", source.trim()).put("parent", current.parent).put("entry", entry).put("output", output.trim())
-                    .put("delete_source", deleteSource)) }
+                    .put("delete_source", deleteSource).put("delete_skipped", deleteSkipped)) }
                 operation = start.getString("operation")
                 var finished = false
                 while (!finished) {
@@ -408,9 +465,14 @@ fun LocalDirectoryScreen(
     activity: FragmentActivity,
     onExit: (() -> Unit)? = null,
     legacyContent: (@Composable () -> Unit)? = null,
+    cloudViewModel: MixcoaraViewModel? = null,
 ) {
     val model: LocalDirectoryViewModel = viewModel()
     val state by model.state.collectAsStateWithLifecycle()
+    val cloudState = cloudViewModel?.state?.collectAsStateWithLifecycle()?.value
+    var showSendToCloudDialog by remember { mutableStateOf(false) }
+    var sendCloudMode by remember { mutableStateOf("raw") }
+    var sendCloudFolderName by remember { mutableStateOf("") }
     var selectedPath by remember { mutableStateOf("") }
     var creating by remember { mutableStateOf(false) }
     var recovering by remember { mutableStateOf(false) }
@@ -672,6 +734,127 @@ fun LocalDirectoryScreen(
             dismissButton = { TextButton(onClick = { deletingItem = null }) { Text("Cancelar") } },
         )
     }
+    state.duplicatePrompt?.let { prompt ->
+        val hasWork = prompt.newFiles > 0 || prompt.deleteSource
+        AlertDialog(
+            onDismissRequest = model::dismissDuplicatePrompt,
+            title = { Text("${prompt.existingNames.size} elemento(s) ya existen") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        buildString {
+                            if (prompt.newFiles > 0) {
+                                append("Los siguientes elementos ya existen y se omitirán (no se sobrescriben). ")
+                                append("Se importarán los ${prompt.newFiles} archivo(s) nuevos restantes.")
+                            } else {
+                                append("Todos los elementos seleccionados ya existen en la bóveda y serán omitidos.")
+                            }
+                            if (prompt.deleteSource) {
+                                append("\n\nTienes marcada la opción de destruir originales. ¿También deseas destruir los originales de los elementos que ya existen?")
+                            }
+                        },
+                    )
+                    prompt.existingNames.take(8).forEach { name ->
+                        Text("• $name", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (prompt.existingNames.size > 8) {
+                        Text("… y ${prompt.existingNames.size - 8} más", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                if (!hasWork) {
+                    Button(onClick = model::dismissDuplicatePrompt) { Text("Entendido") }
+                } else if (prompt.deleteSource) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (prompt.newFiles > 0) {
+                            OutlinedButton(onClick = { model.confirmDuplicateImport(false) }) { Text("Sin destruirlos") }
+                        }
+                        Button(
+                            onClick = { model.confirmDuplicateImport(true) },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        ) { Text("Destruir existentes") }
+                    }
+                } else {
+                    Button(onClick = { model.confirmDuplicateImport(false) }) { Text("Continuar (omitir)") }
+                }
+            },
+            dismissButton = {
+                if (hasWork) {
+                    TextButton(onClick = model::dismissDuplicatePrompt) { Text("Cancelar") }
+                }
+            },
+        )
+    }
+    if (showSendToCloudDialog && cloudViewModel != null) {
+        val cloudOpen = !cloudState?.sessionId.isNullOrBlank()
+        val hasWebDav = cloudViewModel.hasSavedWebDavConfig()
+        AlertDialog(
+            onDismissRequest = { showSendToCloudDialog = false },
+            title = { Text("Enviar bóveda local a la nube (sin recifrar)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Tus archivos ya están cifrados con AES-256-GCM. Elige cómo enviarlos a WebDAV sin volver a cifrarlos:",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { sendCloudMode = "raw" },
+                    ) {
+                        RadioButton(selected = sendCloudMode == "raw", onClick = { sendCloudMode = "raw" })
+                        Column(Modifier.padding(start = 6.dp)) {
+                            Text("Subir tal cual a WebDAV (respaldo directo)", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                            Text("Sube .mixcoara, index.gcm y d/*.gcm tal cual en una carpeta remota. Conserva su contraseña y omite .gcm ya subidos.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable(enabled = cloudOpen) { sendCloudMode = "integrate" },
+                    ) {
+                        RadioButton(selected = sendCloudMode == "integrate", enabled = cloudOpen, onClick = { sendCloudMode = "integrate" })
+                        Column(Modifier.padding(start = 6.dp)) {
+                            Text("Integrar en la bóveda WebDAV abierta", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (cloudOpen) "Integra los archivos ya cifrados dentro de tu bóveda WebDAV para verlos y descargarlos desde la pestaña «Bóveda»."
+                                else "Abre primero tu bóveda WebDAV en la pestaña «Bóveda» para usar esta opción.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = sendCloudFolderName,
+                        onValueChange = { sendCloudFolderName = it },
+                        label = { Text("Nombre de carpeta en la nube") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (!hasWebDav && sendCloudMode == "raw") {
+                        Text(
+                            "Configura primero tus credenciales WebDAV en la pestaña «Bóveda».",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = (sendCloudMode == "raw" && hasWebDav) || (sendCloudMode == "integrate" && cloudOpen),
+                    onClick = {
+                        val destName = sendCloudFolderName.trim().ifBlank { File(state.path).name.ifBlank { "BovedaLocal" } }
+                        showSendToCloudDialog = false
+                        if (sendCloudMode == "raw") {
+                            cloudViewModel.uploadLocalVaultRaw(state.path, destName)
+                        } else {
+                            cloudViewModel.integrateLocalVault(state.session, destName)
+                        }
+                    },
+                ) { Text("Enviar a la nube") }
+            },
+            dismissButton = { TextButton(onClick = { showSendToCloudDialog = false }) { Text("Cancelar") } },
+        )
+    }
     if (state.error.isNotBlank() || state.message.isNotBlank()) {
         AlertDialog(onDismissRequest = model::dismissMessage, title = { Text(if (state.error.isNotBlank()) "No se completó la operación" else "Mixcoara Local") },
             text = { Text(state.error.ifBlank { state.message }) }, confirmButton = { TextButton(onClick = model::dismissMessage) { Text("Entendido") } })
@@ -763,14 +946,31 @@ fun LocalDirectoryScreen(
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                OutlinedButton(
-                    onClick = { newFolderName = ""; showNewFolderDialog = true },
-                    enabled = !state.busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Nueva carpeta")
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { newFolderName = ""; showNewFolderDialog = true },
+                        enabled = !state.busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Nueva carpeta")
+                    }
+                    if (cloudViewModel != null) {
+                        FilledTonalButton(
+                            onClick = {
+                                sendCloudMode = "raw"
+                                sendCloudFolderName = File(state.path).name.ifBlank { "BovedaLocal" }
+                                showSendToCloudDialog = true
+                            },
+                            enabled = !state.busy && cloudState?.activeProgress == null,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Enviar a nube")
+                        }
+                    }
                 }
                 if (contentVisible) {
                     Spacer(Modifier.height(8.dp))

@@ -1,4 +1,4 @@
-# Mixcoara (v3.1.0)
+# Mixcoara (v3.1.1)
 
 Aplicación privada de bóveda cifrada personal disponible para **Android** (Jetpack Compose + Chaquopy) y **Windows** (escritorio ligero con CustomTkinter). Ambas plataformas comparten exactamente el mismo núcleo criptográfico en Python (`android-app/app/src/main/python/`), garantizando compatibilidad total entre tus bóvedas en la nube y locales.
 
@@ -23,7 +23,7 @@ No está planteada para tiendas ni repositorios públicos. En Android, el acceso
 2. **Pestaña Bóveda (Explorador en la nube WebDAV)**:
    - Navegación multinivel con barra de migas de pan (*breadcrumbs*) interactiva, barra de búsqueda y contenido oculto por defecto por privacidad.
    - Administrador de archivos integrado: crear carpetas nuevas, renombrar, mover elementos entre carpetas sin volver a subir su contenido y borrar selección.
-   - Subida de un archivo suelto, **varios archivos a la vez** (en Windows) o carpetas completas (tanto a la raíz como a subdirectorios), con opción para destruir/eliminar los originales tras completarse sin errores.
+   - Subida de un archivo suelto, **varios archivos a la vez** (en Windows) o carpetas completas (tanto a la raíz como a subdirectorios), con pre-revisión y omisión de elementos ya existentes (sin detener la operación) y opción para destruir/eliminar los originales tras completarse sin errores (con confirmación específica si existen omitidos).
    - Preservación automática de la fecha más antigua en archivos de audio y vídeo (`mixcoara_fechas.py` + `meta.gcm`) y metadatos visibles unificados (tamaño en KB/MB/GB y fecha/hora).
    - Validación opcional post-subida (descarga y verificación de etiqueta GCM).
    - Modo de selección múltiple con descarga, movimiento, renombrado y borrado de elementos seleccionados.
@@ -35,7 +35,8 @@ No está planteada para tiendas ni repositorios públicos. En Android, el acceso
 3. **Pestaña Local (Bóvedas locales independientes y `.mixcoara`)**:
    - Creación, apertura y recuperación de bóvedas locales independientes (`MIXCOARA-DIRECTORY-1`) con contraseña propia, sin conexión ni WebDAV.
    - Administrador de archivos integrado: crear carpetas, renombrar, mover entre carpetas, borrar elementos y barra de búsqueda global dentro de la bóveda.
-   - Importación cifrada de un archivo, **varios archivos a la vez** (en Windows) o carpetas completas con opción para eliminar los originales al finalizar correctamente, preservación de fechas de audio/vídeo y exportación de copias descifradas.
+   - Importación cifrada de un archivo, **varios archivos a la vez** (en Windows) o carpetas completas con pre-revisión y omisión de elementos ya existentes sin detener la operación, opción para eliminar los originales al finalizar correctamente (con confirmación si hay duplicados omitidos), preservación de fechas de audio/vídeo y exportación de copias descifradas.
+   - **Envío de bóveda local a la nube sin volver a cifrar** (Windows y Android), eligiendo entre subir la bóveda tal cual a WebDAV (respaldo directo incremental omitiendo `.gcm` ya subidos) o integrarla dentro de la bóveda WebDAV abierta (`local.gcm` + `local.key.gcm`) para explorarla y descargarla desde la pestaña Bóveda.
    - Compatibilidad con cifrado/descifrado de archivos sueltos `.mixcoara` (`MIXCOARA-LOCAL-1`).
 
 4. **Pestaña Configuración y Seguridad**:
@@ -77,7 +78,16 @@ python desktop-app\run.py
 ```powershell
 powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 ```
-- Instalador (requiere Inno Setup 6 / `ISCC.exe`): `desktop-app\dist\installer\Mixcoara-Setup-3.1.0.exe` (al generarse el instalador se limpian automáticamente `desktop-app\build\Mixcoara` y `desktop-app\dist\Mixcoara`; usa `-SkipInstaller` o `-KeepUnpacked` si deseas conservar el ejecutable desempaquetado, y `-CertPath` / `-CertPass` para firma opcional con `signtool`).
+- Instalador (requiere Inno Setup 6 / `ISCC.exe`): `desktop-app\dist\installer\Mixcoara-Setup-3.1.1.exe` (al generarse el instalador se limpian automáticamente `desktop-app\build\Mixcoara` y `desktop-app\dist\Mixcoara`; usa `-SkipInstaller` o `-KeepUnpacked` si deseas conservar el ejecutable desempaquetado, y `-CertPath` / `-CertPass` para firma opcional con `signtool`).
+
+---
+
+## Cambios recientes (v3.1.1 · 24-12-2026)
+
+- Pre-revisión y omisión de elementos ya existentes sin detener la operación en Windows y Android (bóvedas locales y WebDAV), fusionando carpetas existentes.
+- Confirmación explícita para destruir o conservar originales de los elementos omitidos cuando la opción de destruir originales está activada.
+- Envío de bóveda local a la nube sin volver a cifrar los archivos (Windows y Android), con opción de subirla tal cual a WebDAV (respaldo directo incremental) o integrarla en la bóveda WebDAV abierta (`local.gcm` + `local.key.gcm`).
+- Soporte completo en listado, descarga, restauración y reportes WebDAV para archivos `local.gcm`, además de mostrar el resumen de elementos omitidos.
 - Salidas por defecto en la carpeta real de Descargas del usuario (incluyendo redirecciones a OneDrive): `Descargas\Mixcoara\{Descifrados, reportes, .temporales}`.
 
 ![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/asmita0992-collab/mixcoara?utm_source=oss&utm_medium=github&utm_campaign=asmita0992-collab%2Fmixcoara&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)

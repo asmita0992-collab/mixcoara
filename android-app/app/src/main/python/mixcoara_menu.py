@@ -171,7 +171,7 @@ def listar_carpeta(dav: ClienteWebDAV, llaves: Llaves,
         for n, d, t, m in dav.listar_detalle_con_fecha(f"d/{uuid_hijo}"):
             if not d and n == "meta.gcm":
                 tiene_meta = True
-            elif (n == f"{uuid_hijo}.bin" or n.endswith(".part")) and not d:
+            elif (n == f"{uuid_hijo}.bin" or n.endswith(".part") or n == "local.gcm") and not d:
                 tam = (tam or 0) + max(0, t - SOBRECARGA_GCM)
                 if m > 0:
                     dav_mtime = m if dav_mtime <= 0 else min(dav_mtime, m)
@@ -295,8 +295,21 @@ def descargar_entradas(dav: ClienteWebDAV, llaves: Llaves, entradas: List[Entrad
         prog.poner("descargando", rel.name)
         tmp = tmp_dir / f"desc_{uuid_h}.bin"
         try:
-            partes = sorted(n for n, d, _t in dav.listar_detalle(f"d/{uuid_h}") if n.endswith(".part") and not d)
-            if partes:
+            items_nodo = dav.listar_detalle(f"d/{uuid_h}")
+            es_local_integrado = any(n == "local.gcm" and not d for n, d, _t in items_nodo)
+            partes = sorted(n for n, d, _t in items_nodo if n.endswith(".part") and not d)
+            if es_local_integrado:
+                causa = mn.descifrar_local_en_nube(dav, llaves, uuid_h, destino / rel, tmp_dir, prog)
+                if causa:
+                    res["errores"].append((str(rel), causa))
+                    reg.error("descarga_archivo_fallo", archivo=rel, id=uuid_h, causa=causa)
+                else:
+                    mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
+                    if mtime_meta > 0:
+                        fechas.preservar_fechas(mtime_meta, destino / rel)
+                    res["archivos"] += 1
+                    reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
+            elif partes:
                 causa = _descargar_partes(dav, llaves, uuid_h, partes, destino / rel, tmp_dir, prog)
                 if causa:
                     res["errores"].append((str(rel), causa))

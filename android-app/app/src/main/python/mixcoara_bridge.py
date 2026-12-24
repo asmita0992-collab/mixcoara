@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 
 import mixcoara_claves as claves
 import mixcoara_info as info
+import mixcoara_local_vault as local_vault
 import mixcoara_menu as menu
 import mixcoara_nube as nube
 import mixcoara_registro as registro
@@ -368,7 +369,21 @@ def cancelar_operacion(op_id: str) -> str:
     return _respuesta(True, "cancellation_requested")
 
 
-def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False) -> str:
+def comprobar_existentes_subida(session_id: str, local_paths_json: str, target_dir_id: str = "") -> str:
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        rutas = [Path(p) for p in json.loads(local_paths_json)]
+        uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+        data = nube.comprobar_existentes_subida(dav, llaves, rutas, uuid_dir=uuid_dir)
+        return _respuesta(True, "upload_check_ok", data=data)
+    except Exception as ex:
+        registro.error("webdav_comprobar_subida_fallo", exc=ex)
+        return _respuesta(False, "upload_check_failed", str(ex))
+
+
+def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False, delete_skipped: bool = False) -> str:
     sesion = _sesion(session_id)
     dav = sesion["dav"]
     llaves = sesion["llaves"]
@@ -376,12 +391,12 @@ def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id:
     uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
 
     def tarea(prog, op_tmp_dir: Path):
-        return nube.subir_archivo(dav, llaves, ruta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source))
+        return nube.subir_archivo(dav, llaves, ruta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source), eliminar_omitidos=bool(delete_skipped))
 
     return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", str(ruta.name))
 
 
-def subir_archivos(session_id: str, local_paths_json: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False) -> str:
+def subir_archivos(session_id: str, local_paths_json: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False, delete_skipped: bool = False) -> str:
     sesion = _sesion(session_id)
     dav = sesion["dav"]
     llaves = sesion["llaves"]
@@ -389,12 +404,12 @@ def subir_archivos(session_id: str, local_paths_json: str, verify: bool, target_
     uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
 
     def tarea(prog, op_tmp_dir: Path):
-        return nube.subir_archivos(dav, llaves, rutas, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source))
+        return nube.subir_archivos(dav, llaves, rutas, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source), eliminar_omitidos=bool(delete_skipped))
 
     return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", f"{len(rutas)} elemento(s)")
 
 
-def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False) -> str:
+def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False, delete_skipped: bool = False) -> str:
     sesion = _sesion(session_id)
     dav = sesion["dav"]
     llaves = sesion["llaves"]
@@ -402,9 +417,69 @@ def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id:
     uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
 
     def tarea(prog, op_tmp_dir: Path):
-        return nube.subir_carpeta(dav, llaves, carpeta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source))
+        return nube.subir_carpeta(dav, llaves, carpeta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source), eliminar_omitidos=bool(delete_skipped))
 
     return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", str(carpeta.name))
+
+
+def subir_boveda_local_raw(
+    config_json: str,
+    local_vault_path: str,
+    remote_folder: str,
+    private_dir: str,
+    download_dir: str,
+    op_id: str,
+) -> str:
+    try:
+        _configurar_rutas(private_dir, download_dir)
+        cfg = json.loads(config_json)
+        carpeta_remota = (remote_folder or Path(local_vault_path).name or "BovedaLocal").strip()
+        cfg["carpeta"] = carpeta_remota
+        dav = _cliente(json.dumps(cfg, ensure_ascii=False))
+        _validar_acceso(dav)
+        ruta = Path(local_vault_path)
+
+        def tarea(prog, _op_tmp_dir: Path):
+            return nube.subir_boveda_local_raw(dav, ruta, prog=prog)
+
+        return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV (Directo)", carpeta_remota)
+    except Exception as ex:
+        registro.error("subir_boveda_local_raw_fallo", exc=ex)
+        return _respuesta(False, "raw_upload_failed", str(ex))
+
+
+def integrar_boveda_local(
+    cloud_session_id: str,
+    local_session_id: str,
+    target_dir_id: str,
+    root_folder_name: str,
+    op_id: str,
+) -> str:
+    try:
+        sesion = _sesion(cloud_session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        local_path, local_key, local_vid, nodes = local_vault.get_session_info(local_session_id)
+        uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+        nombre = (root_folder_name or local_path.name or "BovedaLocal").strip()
+
+        def tarea(prog, _op_tmp_dir: Path):
+            return nube.integrar_boveda_local_en_nube(
+                dav,
+                llaves,
+                local_path,
+                local_key,
+                local_vid,
+                nodes,
+                target_dir_id=uuid_dir,
+                root_folder_name=nombre,
+                prog=prog,
+            )
+
+        return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV (Integrar Local)", nombre)
+    except Exception as ex:
+        registro.error("integrar_boveda_local_fallo", exc=ex)
+        return _respuesta(False, "integrate_local_failed", str(ex))
 
 
 def descargar_seleccion(session_id: str, entries_json: str, output_dir: str, op_id: str) -> str:

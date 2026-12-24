@@ -5,7 +5,7 @@ mixcoara_info.py - Versión, descripción de la app y registro de cambios.
 Para publicar una versión nueva: sube VERSION y agrega un bloque ARRIBA de CAMBIOS.
 """
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 
 DESCRIPCION = [
     ("¿Qué es Mixcoara?",
@@ -93,6 +93,18 @@ DESCRIPCION = [
 
 # El más reciente primero. Formato: (versión, fecha, [cambios])
 CAMBIOS = [
+    ("3.1.1", "24-12-2026", [
+        "Importación y subida resiliente ante elementos ya existentes (Windows y Android, bóvedas locales y WebDAV): "
+        "antes de iniciar se revisan los duplicados, se informa cuáles ya existen y se omiten sin detener ni cancelar el resto de la operación, "
+        "fusionando carpetas existentes de forma segura.",
+        "Confirmación explícita al destruir originales cuando existen duplicados: si la casilla de destruir originales está activada, "
+        "la app pregunta si también se deben eliminar los originales de los elementos omitidos o conservarlos.",
+        "Envío de bóveda local a la nube sin volver a cifrar los archivos (Windows y Android), con selector para elegir entre dos modos: "
+        "(1) subir la bóveda local tal cual a WebDAV como respaldo directo incremental (omitiendo blobs .gcm ya subidos y conservando su propia contraseña), "
+        "o (2) integrar los archivos ya cifrados dentro de la bóveda WebDAV abierta (local.gcm + local.key.gcm) para explorarlos y descargarlos directamente desde WebDAV.",
+        "Soporte completo en listado, descarga, restauración y reportes de bóveda WebDAV para archivos integrados desde bóvedas locales (local.gcm), "
+        "además de mostrar el detalle de elementos omitidos en los resúmenes de transferencia.",
+    ]),
     ("3.1.0", "24-12-2026", [
         "Administrador de archivos integrado en bóvedas locales y WebDAV (Windows y Android): "
         "creación de carpetas nuevas, renombrado, movimiento instantáneo entre carpetas (sin recifrar ni volver a subir) "

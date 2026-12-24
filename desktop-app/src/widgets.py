@@ -717,9 +717,15 @@ class SummaryModal(BaseModal):
         destination: str,
         errors: List[str],
         open_folder: Optional[str] = None,
+        skipped: Optional[List[str]] = None,
     ) -> None:
-        height = 310 if errors else 260
-        super().__init__(master, theme, title, width=500, height=height)
+        skipped_list = list(skipped or [])
+        height = 260
+        if skipped_list:
+            height += 70
+        if errors:
+            height += 70
+        super().__init__(master, theme, title, width=520, height=min(520, height))
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)
 
@@ -735,6 +741,8 @@ class SummaryModal(BaseModal):
             f"Elementos procesados: {files_count} archivos"
             + (f", {folders_count} carpetas" if folders_count else "")
         ]
+        if skipped_list:
+            lines.append(f"Omitidos (ya existían): {len(skipped_list)}")
         if bytes_count > 0:
             lines.append(f"Volumen transferido: {format_bytes(bytes_count)}")
         if elapsed_sec > 0:
@@ -749,8 +757,22 @@ class SummaryModal(BaseModal):
             font=font_body(13),
             anchor="w",
             justify="left",
-            wraplength=450,
+            wraplength=470,
         ).pack(fill="x", pady=(10, 8))
+
+        if skipped_list:
+            preview = "\n".join(f"• {s}" for s in skipped_list[:6])
+            if len(skipped_list) > 6:
+                preview += f"\n… y {len(skipped_list) - 6} más"
+            ctk.CTkLabel(
+                box,
+                text=f"Omitidos por ya existir:\n{preview}",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+                anchor="w",
+                justify="left",
+                wraplength=470,
+            ).pack(fill="x", pady=(2, 6))
 
         if errors:
             err_text = f"Incidencias ({len(errors)}):\n" + "\n".join(
@@ -763,7 +785,7 @@ class SummaryModal(BaseModal):
                 font=font_small(11),
                 anchor="w",
                 justify="left",
-                wraplength=450,
+                wraplength=470,
             ).pack(fill="x", pady=(4, 8))
 
         row = ctk.CTkFrame(box, fg_color="transparent")
@@ -778,6 +800,110 @@ class SummaryModal(BaseModal):
         make_primary_button(row, theme, text="Entendido", width=120, command=self.destroy).pack(
             side="right"
         )
+
+
+class ExistingItemsModal(BaseModal):
+    """Informa qué elementos ya existen y confirma si omitirlos (y si destruir sus originales)."""
+
+    def __init__(
+        self,
+        master,
+        theme: ThemePalette,
+        existing_names: List[str],
+        new_files: int,
+        delete_source: bool,
+        on_proceed: Callable[[bool], None],
+    ) -> None:
+        has_work = new_files > 0 or delete_source
+        height = 370 if delete_source else 330
+        super().__init__(master, theme, "Elementos ya existentes", width=540, height=height)
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box,
+            text=f"{len(existing_names)} elemento(s) ya existen en el destino",
+            text_color=theme.secondary,
+            font=font_title(17, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+
+        if new_files > 0:
+            intro = (
+                f"Los siguientes elementos ya existen y se omitirán (no se sobrescriben). "
+                f"Se procesarán los {new_files} archivo(s) nuevos restantes."
+            )
+        else:
+            intro = "Todos los elementos seleccionados ya existen en el destino y serán omitidos."
+        if delete_source:
+            intro += (
+                "\n\nTienes marcada la opción de destruir originales. "
+                "¿También deseas destruir los originales de los elementos que ya existen?"
+            )
+
+        ctk.CTkLabel(
+            box,
+            text=intro,
+            text_color=theme.on_surface,
+            font=font_body(12),
+            anchor="w",
+            justify="left",
+            wraplength=490,
+        ).pack(fill="x", pady=(6, 10))
+
+        list_card = make_card(box, theme, alt=True)
+        list_card.pack(fill="both", expand=True, pady=(0, 12))
+        tb = ctk.CTkTextbox(
+            list_card,
+            fg_color="transparent",
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            wrap="word",
+        )
+        tb.pack(fill="both", expand=True, padx=8, pady=6)
+        lines = [f"• {name}" for name in existing_names[:50]]
+        if len(existing_names) > 50:
+            lines.append(f"… y {len(existing_names) - 50} más")
+        tb.insert("1.0", "\n".join(lines))
+        tb.configure(state="disabled")
+
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(side="bottom", fill="x")
+
+        if not has_work:
+            make_primary_button(row, theme, text="Entendido", width=120, command=self.destroy).pack(
+                side="right"
+            )
+            return
+
+        make_secondary_button(row, theme, text="Cancelar", width=96, command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+
+        if delete_source:
+            def _keep_skipped() -> None:
+                self.destroy()
+                on_proceed(False)
+
+            def _destroy_skipped() -> None:
+                self.destroy()
+                on_proceed(True)
+
+            make_danger_button(
+                row, theme, text="Destruir existentes", width=155, command=_destroy_skipped
+            ).pack(side="right", padx=(8, 0))
+            if new_files > 0:
+                make_primary_button(
+                    row, theme, text="Omitir sin destruirlos", width=165, command=_keep_skipped
+                ).pack(side="right")
+        else:
+            def _continue() -> None:
+                self.destroy()
+                on_proceed(False)
+
+            make_primary_button(
+                row, theme, text="Continuar (omitir)", width=155, command=_continue
+            ).pack(side="right")
 
 
 class TextPromptModal(BaseModal):

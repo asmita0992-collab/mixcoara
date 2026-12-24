@@ -114,6 +114,20 @@ def log_error(event: str, exc: Optional[BaseException] = None, **datos: Any) -> 
     registro.error(event, exc=exc, **datos)
 
 
+def check_upload_existing(
+    session_id: str,
+    local_paths: List[str],
+    target_dir_id: str = "",
+) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.comprobar_existentes_subida(
+            session_id,
+            json.dumps(local_paths, ensure_ascii=False),
+            target_dir_id,
+        )
+    )
+
+
 def upload_file(
     session_id: str,
     local_path: str,
@@ -121,9 +135,12 @@ def upload_file(
     target_dir_id: str,
     op_id: str,
     delete_source: bool = False,
+    delete_skipped: bool = False,
 ) -> BridgeResponse:
     return _parse_bridge(
-        bridge.subir_archivo(session_id, local_path, verify, target_dir_id, op_id, delete_source)
+        bridge.subir_archivo(
+            session_id, local_path, verify, target_dir_id, op_id, delete_source, delete_skipped
+        )
     )
 
 
@@ -134,6 +151,7 @@ def upload_files(
     target_dir_id: str,
     op_id: str,
     delete_source: bool = False,
+    delete_skipped: bool = False,
 ) -> BridgeResponse:
     return _parse_bridge(
         bridge.subir_archivos(
@@ -143,6 +161,7 @@ def upload_files(
             target_dir_id,
             op_id,
             delete_source,
+            delete_skipped,
         )
     )
 
@@ -154,9 +173,48 @@ def upload_folder(
     target_dir_id: str,
     op_id: str,
     delete_source: bool = False,
+    delete_skipped: bool = False,
 ) -> BridgeResponse:
     return _parse_bridge(
-        bridge.subir_carpeta(session_id, local_path, verify, target_dir_id, op_id, delete_source)
+        bridge.subir_carpeta(
+            session_id, local_path, verify, target_dir_id, op_id, delete_source, delete_skipped
+        )
+    )
+
+
+def upload_local_vault_raw(
+    cfg: VaultConfig,
+    local_vault_path: str,
+    remote_folder: str,
+    op_id: str,
+) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.subir_boveda_local_raw(
+            cfg.to_bridge_json(),
+            local_vault_path,
+            remote_folder,
+            _private_str(),
+            _download_str(),
+            op_id,
+        )
+    )
+
+
+def integrate_local_vault(
+    cloud_session_id: str,
+    local_session_id: str,
+    target_dir_id: str,
+    root_folder_name: str,
+    op_id: str,
+) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.integrar_boveda_local(
+            cloud_session_id,
+            local_session_id,
+            target_dir_id,
+            root_folder_name,
+            op_id,
+        )
     )
 
 

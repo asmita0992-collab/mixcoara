@@ -19,6 +19,7 @@ from ..selection_helpers import (
 from ..widgets import (
     BaseModal,
     ConfirmModal,
+    ExistingItemsModal,
     FolderPickerModal,
     HeroCard,
     MessageModal,
@@ -1034,6 +1035,13 @@ class LocalTab(ctk.CTkFrame):
             text="+ Nueva carpeta",
             height=40,
             command=self._create_local_folder,
+        ).pack(side="left", fill="x", expand=True, padx=5)
+        make_accent_button(
+            add_row,
+            theme,
+            text="☁ Enviar a la nube",
+            height=40,
+            command=self._open_send_to_cloud,
         ).pack(side="left", fill="x", expand=True, padx=(5, 0))
 
         if not visible:
@@ -1617,14 +1625,242 @@ class LocalTab(ctk.CTkFrame):
             self.app,
             self.app,
             is_folder=is_folder,
-            on_submit=lambda src, delete_src: self._start_local_op("import", source=src, delete_source=delete_src),
+            on_submit=lambda src, delete_src: self._check_and_import(source=src, delete_source=delete_src),
         )
 
     def _open_import_multiple(self) -> None:
         _LocalMultiImportModal(
             self.app,
             self.app,
-            on_submit=lambda srcs, delete_src: self._start_local_op("import", sources=srcs, delete_source=delete_src),
+            on_submit=lambda srcs, delete_src: self._check_and_import(sources=srcs, delete_source=delete_src),
+        )
+
+    def _check_and_import(
+        self,
+        source: str = "",
+        sources: Optional[List[str]] = None,
+        delete_source: bool = False,
+    ) -> None:
+        sid = self.app.local_session_id
+        if not sid or self._busy_local:
+            return
+        self.app.set_status("Revisando elementos existentes…")
+
+        def _worker() -> None:
+            payload: Dict[str, Any] = {
+                "sid": sid,
+                "source": source,
+                "parent": self.app.local_parent,
+            }
+            if sources:
+                payload["sources"] = sources
+            ok, data, msg = backend.local_dispatch("check_import", payload)
+
+            def _ui() -> None:
+                self.app.set_status("")
+                if not ok:
+                    MessageModal(self.app, self.app.theme, "No se pudo revisar el origen", msg, is_error=True)
+                    return
+                existing = list(data.get("existing") or [])
+                new_files = int(data.get("new_files") or 0)
+                if not existing:
+                    self._start_local_op(
+                        "import",
+                        source=source,
+                        sources=sources,
+                        delete_source=delete_source,
+                        delete_skipped=False,
+                    )
+                    return
+                names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
+                ExistingItemsModal(
+                    self.app,
+                    self.app.theme,
+                    existing_names=names,
+                    new_files=new_files,
+                    delete_source=delete_source,
+                    on_proceed=lambda del_skip: self._start_local_op(
+                        "import",
+                        source=source,
+                        sources=sources,
+                        delete_source=delete_source,
+                        delete_skipped=del_skip,
+                    ),
+                )
+
+            self.app.run_on_ui(_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_send_to_cloud(self) -> None:
+        sid = self.app.local_session_id
+        local_path = self.app.local_path
+        if not sid or not local_path or self._busy_local or self.app.is_busy():
+            return
+        cfg = self.app.cloud_config
+        cloud_sid = self.app.cloud_session_id
+        if not cfg.is_complete() and not cloud_sid:
+            MessageModal(
+                self.app,
+                self.app.theme,
+                "Configura WebDAV primero",
+                "Para enviar tu bóveda local a la nube sin recifrar, configura primero tus datos de conexión WebDAV en la pestaña «Bóveda».",
+                is_error=True,
+            )
+            return
+
+        theme = self.app.theme
+        modal = BaseModal(self.app, theme, "Enviar bóveda local a la nube (sin recifrar)", width=560, height=420)
+        box = ctk.CTkFrame(modal, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box,
+            text="Enviar bóveda local sin volver a cifrar",
+            text_color=theme.primary,
+            font=font_title(17, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            box,
+            text="Tus archivos ya están cifrados con AES-256-GCM. Elige cómo quieres enviarlos a tu nube WebDAV:",
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            justify="left",
+            wraplength=510,
+        ).pack(fill="x", pady=(4, 12))
+
+        mode_var = ctk.StringVar(value="raw")
+
+        # Opción 1: Tal cual a WebDAV
+        opt1 = make_card(box, theme, alt=True)
+        opt1.pack(fill="x", pady=(0, 8))
+        o1_in = ctk.CTkFrame(opt1, fg_color="transparent")
+        o1_in.pack(fill="x", padx=12, pady=10)
+        ctk.CTkRadioButton(
+            o1_in,
+            text="Subir bóveda local tal cual a WebDAV (respaldo directo)",
+            variable=mode_var,
+            value="raw",
+            text_color=theme.on_surface,
+            fg_color=theme.primary,
+            hover_color=theme.primary_hover,
+            font=font_body(12, bold=True),
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            o1_in,
+            text="Sube .mixcoara, index.gcm y d/*.gcm tal cual en una carpeta remota de WebDAV. Conserva su propia contraseña y omite .gcm ya subidos.",
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+            justify="left",
+            wraplength=480,
+        ).pack(fill="x", padx=(24, 0), pady=(2, 0))
+
+        # Opción 2: Integrar en bóveda WebDAV abierta
+        opt2 = make_card(box, theme, alt=True)
+        opt2.pack(fill="x", pady=(0, 12))
+        o2_in = ctk.CTkFrame(opt2, fg_color="transparent")
+        o2_in.pack(fill="x", padx=12, pady=10)
+        ctk.CTkRadioButton(
+            o2_in,
+            text="Integrar dentro de la bóveda WebDAV abierta",
+            variable=mode_var,
+            value="integrate",
+            state="normal" if cloud_sid else "disabled",
+            text_color=theme.on_surface,
+            fg_color=theme.primary,
+            hover_color=theme.primary_hover,
+            font=font_body(12, bold=True),
+        ).pack(anchor="w")
+        sub2 = (
+            "Integra los archivos ya cifrados dentro de tu bóveda WebDAV abierta para explorarlos y descargarlos desde la pestaña «Bóveda» sin recifrar."
+            if cloud_sid
+            else "Abre primero tu bóveda WebDAV en la pestaña «Bóveda» para usar esta opción (o usa la opción 1 directamente)."
+        )
+        ctk.CTkLabel(
+            o2_in,
+            text=sub2,
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+            justify="left",
+            wraplength=480,
+        ).pack(fill="x", padx=(24, 0), pady=(2, 0))
+
+        ctk.CTkLabel(
+            box,
+            text="Nombre de carpeta destino en la nube",
+            text_color=theme.on_surface_variant,
+            font=font_small(12, bold=True),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+        folder_entry = make_entry(box, theme, placeholder=Path(local_path).name or "MiBovedaLocal")
+        folder_entry.insert(0, Path(local_path).name or "MiBovedaLocal")
+        folder_entry.pack(fill="x", pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(box, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x")
+        make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=modal.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+
+        def _go() -> None:
+            dest_name = folder_entry.get().strip() or Path(local_path).name or "BovedaLocal"
+            chosen = mode_var.get()
+            modal.destroy()
+            if chosen == "raw":
+                if not cfg.is_complete():
+                    MessageModal(
+                        self.app,
+                        self.app.theme,
+                        "Falta conexión WebDAV",
+                        "Completa la configuración del servidor WebDAV en la pestaña «Bóveda».",
+                        is_error=True,
+                    )
+                    return
+                self.app.run_webdav_transfer(
+                    title=f"Enviando bóveda local «{dest_name}» (sin recifrar)",
+                    launch_fn=lambda op_id: backend.upload_local_vault_raw(
+                        cfg, local_path, dest_name, op_id
+                    ),
+                    on_completed=lambda res: self._show_cloud_send_summary(res, dest_name, is_raw=True),
+                )
+            else:
+                target_dir = self.app.cloud_breadcrumbs[-1][0] if self.app.cloud_breadcrumbs else ""
+                self.app.run_webdav_transfer(
+                    title=f"Integrando «{dest_name}» en WebDAV (sin recifrar)",
+                    launch_fn=lambda op_id: backend.integrate_local_vault(
+                        cloud_sid, sid, target_dir, dest_name, op_id
+                    ),
+                    on_completed=lambda res: self._show_cloud_send_summary(res, dest_name, is_raw=False),
+                )
+
+        make_primary_button(btn_row, theme, text="Enviar a la nube", width=155, command=_go).pack(
+            side="right"
+        )
+
+    def _show_cloud_send_summary(self, res: Optional[dict], dest_name: str, is_raw: bool) -> None:
+        r = res or {}
+        raw_errs = r.get("fallidos") or []
+        errors: List[str] = []
+        for item in raw_errs:
+            if isinstance(item, list) and len(item) >= 2:
+                errors.append(f"{item[0]}: {item[1]}")
+            else:
+                errors.append(str(item))
+        SummaryModal(
+            self.app,
+            self.app.theme,
+            title="Bóveda local enviada a la nube" if is_raw else "Bóveda local integrada en WebDAV",
+            files_count=int(r.get("ok") or 0),
+            folders_count=int(r.get("carpetas") or 0),
+            bytes_count=int(r.get("bytes") or 0),
+            elapsed_sec=float(r.get("segundos") or 0.0),
+            destination=dest_name,
+            errors=errors,
+            skipped=list(r.get("omitidos") or []),
         )
 
     def _open_export(self, items: List[Dict[str, Any]]) -> None:
@@ -1652,6 +1888,7 @@ class LocalTab(ctk.CTkFrame):
         output: str = "",
         sources: Optional[List[str]] = None,
         delete_source: bool = False,
+        delete_skipped: bool = False,
     ) -> None:
         sid = self.app.local_session_id
         if not sid or self._busy_local:
@@ -1684,6 +1921,7 @@ class LocalTab(ctk.CTkFrame):
                 "entry": entry,
                 "output": output,
                 "delete_source": bool(delete_source),
+                "delete_skipped": bool(delete_skipped),
             }
             if sources:
                 payload["sources"] = sources

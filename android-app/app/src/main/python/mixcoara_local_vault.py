@@ -553,7 +553,90 @@ def _rep_item(op, estado, origen="", destino="", ident="", tam=0, msg=""):
         try: r.item(estado, origen, destino, ident, tam, msg)
         except Exception: pass
 
-def _import(s, source, parent, op, sources=None, delete_source=False):
+def _prune_empty_dirs(root: Path) -> None:
+    """Elimina subcarpetas vacías de abajo hacia arriba, incluyendo root si queda vacía."""
+    if not root.is_dir():
+        return
+    for dirpath, _dirnames, _filenames in os.walk(str(root), topdown=False):
+        p = Path(dirpath)
+        try:
+            if not any(p.iterdir()):
+                p.rmdir()
+        except OSError:
+            pass
+
+
+def get_session_info(sid):
+    """Devuelve (path, key, vid, nodes_copy) de una sesión local abierta (solo uso interno)."""
+    with _guard:
+        s = _session(sid)
+        return s["path"], bytes(s["key"]), s["vid"], copy.deepcopy(s["nodes"])
+
+
+def check_import(sid, source="", parent="", sources=None):
+    """Pre-escanea qué elementos ya existen en la bóveda antes de importar."""
+    s = _session(sid)
+    raw_sources = list(sources) if sources else ([source] if source else [])
+    if not raw_sources:
+        raise VaultError("Selecciona al menos un archivo o carpeta para importar.")
+    vault = s["path"]
+    resolved_sources = []
+    for raw in raw_sources:
+        p = Path(raw)
+        if p.is_symlink():
+            raise VaultError("No se importan enlaces simbólicos.")
+        resolved = p.resolve(strict=True)
+        if resolved == vault or resolved in vault.parents or vault in resolved.parents:
+            raise VaultError("El origen no puede contener la bóveda ni estar dentro de ella.")
+        resolved_sources.append(resolved)
+    nodes = copy.deepcopy(s["nodes"])
+    if parent and not any(n["id"] == parent and n["dir"] for n in nodes):
+        raise VaultError("Carpeta de destino no válida.")
+
+    existing = []
+    new_files = 0
+    new_bytes = 0
+
+    def scan(path, parent_id, rel_prefix=""):
+        nonlocal new_files, new_bytes
+        if path.is_symlink():
+            raise VaultError("Se detectó un enlace; no se importó la selección.")
+        name = _safe(path.name)
+        rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+        if not path.is_dir() and not path.is_file():
+            raise VaultError("Tipo de archivo no admitido.")
+        is_dir = path.is_dir()
+        match = next((n for n in nodes if n["parent"] == parent_id and n["name"] == name), None)
+        if match is not None:
+            if is_dir and match["dir"]:
+                for child in sorted(path.iterdir()):
+                    scan(child, match["id"], rel_path)
+            else:
+                existing.append({
+                    "name": name,
+                    "rel_path": rel_path,
+                    "source": str(path),
+                    "is_dir": is_dir,
+                })
+            return
+        ident = _id()
+        nodes.append({"id": ident, "parent": parent_id, "name": name, "dir": is_dir, "size": 0, "mtime": 0.0})
+        if is_dir:
+            for child in sorted(path.iterdir()):
+                scan(child, ident, rel_path)
+        else:
+            new_files += 1
+            try:
+                new_bytes += path.stat().st_size
+            except OSError:
+                pass
+
+    for src_item in resolved_sources:
+        scan(src_item, parent)
+    return {"existing": existing, "new_files": new_files, "new_bytes": new_bytes}
+
+
+def _import(s, source, parent, op, sources=None, delete_source=False, delete_skipped=False):
     raw_sources = list(sources) if sources else ([source] if source else [])
     if not raw_sources:
         raise VaultError("Selecciona al menos un archivo o carpeta para importar.")
@@ -570,15 +653,33 @@ def _import(s, source, parent, op, sources=None, delete_source=False):
     if parent and not any(n["id"] == parent and n["dir"] for n in nodes):
         raise VaultError("Carpeta de destino no válida.")
     _phase(op, "Escaneando elementos" if len(resolved_sources) > 1 else "Escaneando carpeta")
-    planned=[]
-    def scan(path, parent_id):
+    planned = []
+    skipped = []
+
+    def scan(path, parent_id, rel_prefix=""):
         _check(op)
         if path.is_symlink(): raise VaultError("Se detectó un enlace; no se importó la selección.")
-        name = _safe(path.name); ident = _id()
-        if any(n["parent"] == parent_id and n["name"] == name for n in nodes):
-            raise VaultError(f"Ya existe un elemento llamado «{name}». No se sobrescribe.")
+        name = _safe(path.name)
+        rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
         if not path.is_dir() and not path.is_file(): raise VaultError("Tipo de archivo no admitido.")
         is_dir = path.is_dir()
+        existing = next((n for n in nodes if n["parent"] == parent_id and n["name"] == name), None)
+        if existing is not None:
+            if is_dir and existing["dir"]:
+                for child in sorted(path.iterdir()):
+                    scan(child, existing["id"], rel_path)
+            else:
+                skipped.append({
+                    "name": name,
+                    "rel_path": rel_path,
+                    "source": path,
+                    "is_dir": is_dir,
+                })
+                _rep_item(op, "OMITIDO", str(path), rel_path, existing["id"], 0, "Ya existe en la bóveda")
+                if _reg is not None:
+                    _reg.info("local_import_omitido", boveda=str(vault), elemento=rel_path)
+            return
+        ident = _id()
         mtime = 0.0
         if not is_dir:
             if _fechas is not None:
@@ -593,48 +694,111 @@ def _import(s, source, parent, op, sources=None, delete_source=False):
                 mtime = float(path.stat().st_mtime)
             except OSError:
                 mtime = 0.0
-        n={"id":ident,"parent":parent_id,"name":name,"dir":is_dir,"size":0 if is_dir else path.stat().st_size,"mtime":mtime}
+        n = {"id": ident, "parent": parent_id, "name": name, "dir": is_dir, "size": 0 if is_dir else path.stat().st_size, "mtime": mtime}
         nodes.append(n)
         if n["dir"]:
-            for child in sorted(path.iterdir()): scan(child, ident)
-        else: planned.append((path,n))
+            for child in sorted(path.iterdir()):
+                scan(child, ident, rel_path)
+        else:
+            planned.append((path, n))
+
     for src_item in resolved_sources:
         scan(src_item, parent)
-    total=sum(n["size"] for _,n in planned)
-    if shutil.disk_usage(vault).free < total + len(planned)*28 + 2*1024*1024:
+    total = sum(n["size"] for _, n in planned)
+    if planned and shutil.disk_usage(vault).free < total + len(planned) * 28 + 2 * 1024 * 1024:
         raise VaultError("Espacio insuficiente para importar la selección.")
-    _phase(op,"Cifrando e importando",total)
-    created=[]
+    _phase(op, "Cifrando e importando", total)
+    created = []
     try:
-        for path,n in planned:
-            _check(op); op["current"]=n["name"]
-            blob=vault/"d"/(n["id"]+".gcm")
-            _crypt_file(s,path,blob,n["id"],op)
+        for path, n in planned:
+            _check(op); op["current"] = n["name"]
+            blob = vault / "d" / (n["id"] + ".gcm")
+            _crypt_file(s, path, blob, n["id"], op)
             if _fechas is not None and n.get("mtime"):
                 _fechas.preservar_fechas(n["mtime"], blob)
             created.append(blob)
             if path.stat().st_size != n["size"]: raise VaultError("El origen cambió durante la importación.")
-            op["files"]+=1
-            _rep_item(op,"OK",str(path),n["name"],n["id"],n["size"])
-        _check(op); op["phase"]="Guardando índice cifrado"
-        _save(s,nodes); s["nodes"]=nodes
+            op["files"] += 1
+            _rep_item(op, "OK", str(path), n["name"], n["id"], n["size"])
+        if len(nodes) != len(s["nodes"]):
+            _check(op); op["phase"] = "Guardando índice cifrado"
+            _save(s, nodes); s["nodes"] = nodes
+
         deleted_errors = []
         if delete_source:
             op["phase"] = "Eliminando originales"
-            for src_item in resolved_sources:
-                try:
-                    _eliminar_origen_seguro(src_item)
-                    if _reg is not None:
-                        _reg.info("local_origen_eliminado", origen=str(src_item))
-                except Exception as exc:
-                    deleted_errors.append(f"{src_item.name}: {exc}")
-                    if _reg is not None:
-                        _reg.aviso("local_origen_no_eliminado", origen=str(src_item), causa=str(exc))
-        if delete_source:
+            has_unremoved_skipped = bool(skipped) and not bool(delete_skipped)
+            if not has_unremoved_skipped:
+                for src_item in resolved_sources:
+                    try:
+                        _eliminar_origen_seguro(src_item)
+                        if _reg is not None:
+                            _reg.info("local_origen_eliminado", origen=str(src_item))
+                    except Exception as exc:
+                        deleted_errors.append(f"{src_item.name}: {exc}")
+                        if _reg is not None:
+                            _reg.aviso("local_origen_no_eliminado", origen=str(src_item), causa=str(exc))
+            else:
+                # Eliminar solo los archivos recién importados y limpiar carpetas que queden vacías.
+                for path, _n in planned:
+                    try:
+                        _eliminar_origen_seguro(path)
+                        if _reg is not None:
+                            _reg.info("local_origen_eliminado", origen=str(path))
+                    except Exception as exc:
+                        deleted_errors.append(f"{path.name}: {exc}")
+                        if _reg is not None:
+                            _reg.aviso("local_origen_no_eliminado", origen=str(path), causa=str(exc))
+                for src_item in resolved_sources:
+                    if src_item.is_dir():
+                        _prune_empty_dirs(src_item)
+
+        skipped_names = [x["rel_path"] for x in skipped]
+        skipped_note = ""
+        if skipped_names:
+            preview = ", ".join(skipped_names[:5])
+            if len(skipped_names) > 5:
+                preview += f" y {len(skipped_names) - 5} más"
+            skipped_note = f"\nOmitidos por ya existir ({len(skipped_names)}): {preview}."
+
+        if not planned and skipped_names:
+            if delete_source and delete_skipped:
+                if deleted_errors:
+                    msg = (
+                        f"Todos los elementos ya existían y fueron omitidos ({len(skipped_names)}), "
+                        f"pero no se pudieron eliminar algunos originales: {'; '.join(deleted_errors[:3])}"
+                        + skipped_note
+                    )
+                else:
+                    msg = (
+                        f"Todos los elementos ya existían y fueron omitidos ({len(skipped_names)}). "
+                        f"Los originales omitidos fueron eliminados tras tu confirmación."
+                        + skipped_note
+                    )
+            else:
+                msg = (
+                    f"Todos los elementos ya existían en la bóveda y fueron omitidos ({len(skipped_names)}). "
+                    f"Los originales se conservaron."
+                    + skipped_note
+                )
+        elif delete_source:
             if deleted_errors:
                 msg = (
                     f"Importación terminada ({len(planned)} archivos), pero no se pudieron eliminar "
                     f"algunos originales: {'; '.join(deleted_errors[:3])}"
+                    + skipped_note
+                )
+            elif skipped_names and not delete_skipped:
+                msg = (
+                    f"Importación terminada ({len(planned)} archivos nuevos). "
+                    f"Los originales nuevos fueron eliminados; los {len(skipped_names)} omitidos se conservaron."
+                    + skipped_note
+                )
+            elif skipped_names and delete_skipped:
+                msg = (
+                    f"Importación terminada ({len(planned)} archivos nuevos, {len(skipped_names)} omitidos). "
+                    f"Todos los originales fueron eliminados."
+                    + skipped_note
                 )
             else:
                 msg = (
@@ -647,10 +811,26 @@ def _import(s, source, parent, op, sources=None, delete_source=False):
                 f"Importación terminada ({len(planned)} archivos). Los originales se conservaron."
                 if len(planned) != 1
                 else "Importación terminada. Los originales se conservaron."
-            )
+            ) + skipped_note
+
         if _reg is not None:
-            _reg.info("local_import_ok", boveda=str(vault), archivos=len(planned), bytes=total, eliminar_origen=bool(delete_source))
-        return {"message": msg, "files": len(planned), "deleted": bool(delete_source and not deleted_errors)}
+            _reg.info(
+                "local_import_ok",
+                boveda=str(vault),
+                archivos=len(planned),
+                omitidos=len(skipped_names),
+                bytes=total,
+                eliminar_origen=bool(delete_source),
+                eliminar_omitidos=bool(delete_skipped),
+            )
+        return {
+            "message": msg,
+            "files": len(planned),
+            "skipped": skipped_names,
+            "skipped_count": len(skipped_names),
+            "deleted": bool(delete_source and not deleted_errors),
+            "deleted_skipped": bool(delete_source and delete_skipped and not deleted_errors),
+        }
     except BaseException:
         for blob in created: blob.unlink(missing_ok=True)
         raise
@@ -743,7 +923,7 @@ def _export(s, ident, output, op, entries=None):
     finally:
         if work.exists(): shutil.rmtree(work)
 
-def start(sid, kind, source="", parent="", entry="", output="", sources=None, entries=None, delete_source=False):
+def start(sid, kind, source="", parent="", entry="", output="", sources=None, entries=None, delete_source=False, delete_skipped=False):
     s=_session(sid)
     if kind not in ("import","export"): raise VaultError("Operación no válida.")
     if any(x["path"]==s["path"] and x["busy"] for x in _sessions.values()):
@@ -763,7 +943,7 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None, en
     def run():
         err=""
         try:
-            op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source)) if kind=="import" else _export(s,entry,output,op,entries=entries)
+            op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source),delete_skipped=bool(delete_skipped)) if kind=="import" else _export(s,entry,output,op,entries=entries)
         except Exception as e:
             err=str(e) or type(e).__name__; op["error"]=err
             if _reg is not None and not op["cancel"]:
@@ -801,6 +981,7 @@ def dispatch(action, payload="{}"):
                 "create":create,"open":open_vault,"recover":recover,"list":list_entries,
                 "search":search_entries,"report":export_report,"list_dirs":list_dirs,
                 "mkdir":mkdir,"rename":rename_entry,"move":move_entries,"delete":delete_entry,
+                "check_import":check_import,
                 "close":close,"start":start,"poll":poll,"cancel":cancel,"forget":forget
             }
             if action not in funcs: raise VaultError("Acción no válida.")

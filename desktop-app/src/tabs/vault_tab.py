@@ -20,6 +20,7 @@ from ..secure_store import VaultConfig
 from ..widgets import (
     BaseModal,
     ConfirmModal,
+    ExistingItemsModal,
     FolderPickerModal,
     HeroCard,
     MessageModal,
@@ -1640,6 +1641,47 @@ class VaultTab(ctk.CTkFrame):
 
         threading.Thread(target=_worker_dirs, daemon=True).start()
 
+    def _check_and_run_upload(
+        self,
+        paths_to_check: List[str],
+        delete_source: bool,
+        on_ready: Callable[[bool], None],
+    ) -> None:
+        sid = self.app.cloud_session_id
+        if not sid:
+            return
+        target_dir = self._current_dir_id()
+        self.app.set_status("Revisando elementos existentes en WebDAV…")
+
+        def _worker() -> None:
+            res = backend.check_upload_existing(sid, paths_to_check, target_dir)
+
+            def _ui() -> None:
+                self.app.set_status("")
+                if not res.ok:
+                    # Si falla la comprobación previa, seguimos igualmente (el motor ya omite existentes)
+                    on_ready(False)
+                    return
+                data = res.data or {}
+                existing = list(data.get("existing") or [])
+                new_files = int(data.get("new_files") or 0)
+                if not existing:
+                    on_ready(False)
+                    return
+                names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
+                ExistingItemsModal(
+                    self.app,
+                    self.app.theme,
+                    existing_names=names,
+                    new_files=new_files,
+                    delete_source=delete_source,
+                    on_proceed=on_ready,
+                )
+
+            self.app.run_on_ui(_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _open_upload(self, is_folder: bool) -> None:
         sid = self.app.cloud_session_id
         if not sid:
@@ -1647,22 +1689,27 @@ class VaultTab(ctk.CTkFrame):
         target_dir = self._current_dir_id()
 
         def _start(local_path: str, verify: bool, delete_source: bool) -> None:
-            if is_folder:
-                self.app.run_webdav_transfer(
-                    title="Subiendo carpeta",
-                    launch_fn=lambda op_id: backend.upload_folder(
-                        sid, local_path, verify, target_dir, op_id, delete_source=delete_source
-                    ),
-                    on_completed=lambda res: self._show_upload_summary(res, is_folder=True),
-                )
-            else:
-                self.app.run_webdav_transfer(
-                    title="Subiendo archivo",
-                    launch_fn=lambda op_id: backend.upload_file(
-                        sid, local_path, verify, target_dir, op_id, delete_source=delete_source
-                    ),
-                    on_completed=lambda res: self._show_upload_summary(res, is_folder=False),
-                )
+            def _launch(delete_skipped: bool) -> None:
+                if is_folder:
+                    self.app.run_webdav_transfer(
+                        title="Subiendo carpeta",
+                        launch_fn=lambda op_id: backend.upload_folder(
+                            sid, local_path, verify, target_dir, op_id,
+                            delete_source=delete_source, delete_skipped=delete_skipped,
+                        ),
+                        on_completed=lambda res: self._show_upload_summary(res, is_folder=True),
+                    )
+                else:
+                    self.app.run_webdav_transfer(
+                        title="Subiendo archivo",
+                        launch_fn=lambda op_id: backend.upload_file(
+                            sid, local_path, verify, target_dir, op_id,
+                            delete_source=delete_source, delete_skipped=delete_skipped,
+                        ),
+                        on_completed=lambda res: self._show_upload_summary(res, is_folder=False),
+                    )
+
+            self._check_and_run_upload([local_path], delete_source, _launch)
 
         _UploadModal(self.app, self.app, is_folder=is_folder, on_submit=_start)
 
@@ -1673,13 +1720,18 @@ class VaultTab(ctk.CTkFrame):
         target_dir = self._current_dir_id()
 
         def _start(local_paths: List[str], verify: bool, delete_source: bool) -> None:
-            self.app.run_webdav_transfer(
-                title=f"Subiendo {len(local_paths)} archivo(s)",
-                launch_fn=lambda op_id: backend.upload_files(
-                    sid, local_paths, verify, target_dir, op_id, delete_source=delete_source
-                ),
-                on_completed=lambda res: self._show_upload_summary(
-                    res, is_folder=False, is_multiple=True
+            self._check_and_run_upload(
+                local_paths,
+                delete_source,
+                lambda delete_skipped: self.app.run_webdav_transfer(
+                    title=f"Subiendo {len(local_paths)} archivo(s)",
+                    launch_fn=lambda op_id: backend.upload_files(
+                        sid, local_paths, verify, target_dir, op_id,
+                        delete_source=delete_source, delete_skipped=delete_skipped,
+                    ),
+                    on_completed=lambda res: self._show_upload_summary(
+                        res, is_folder=False, is_multiple=True
+                    ),
                 ),
             )
 
@@ -1699,12 +1751,13 @@ class VaultTab(ctk.CTkFrame):
             self.app,
             self.app.theme,
             title=title,
-            files_count=int(r.get("ok") or (0 if (is_folder or is_multiple) else 1)),
+            files_count=int(r.get("ok") or 0),
             folders_count=int(r.get("carpetas") or 0),
             bytes_count=int(r.get("bytes") or 0),
             elapsed_sec=float(r.get("segundos") or 0.0),
             destination=self.app.cloud_config.folder or "Mixcoara",
             errors=_parse_errors(r.get("fallidos")),
+            skipped=list(r.get("omitidos") or []),
         )
         self.refresh_directory()
 

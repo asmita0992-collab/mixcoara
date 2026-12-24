@@ -3,6 +3,12 @@
 # Formato de cabecera: [Versión | Fecha]
 # Formato de cada cambio: - Descripción del cambio
 
+[3.1.1 | 24-12-2026]
+- Importación y subida resiliente ante elementos ya existentes (Windows y Android, bóvedas locales y WebDAV): antes de iniciar se revisan los duplicados, se informa cuáles ya existen y se omiten sin detener el resto de la operación, fusionando carpetas existentes de forma segura.
+- Confirmación explícita al destruir originales con duplicados: si está marcada la opción de destruir originales, se pregunta si también deseas destruir los originales de los elementos omitidos o conservarlos.
+- Envío de bóveda local a la nube sin volver a cifrar los archivos (Windows y Android), con diálogo para elegir entre: (1) subir la bóveda local tal cual a WebDAV como respaldo directo incremental (omitiendo .gcm ya subidos y conservando su contraseña), o (2) integrar los archivos ya cifrados dentro de la bóveda WebDAV abierta (local.gcm + local.key.gcm) para verlos y descargarlos desde el explorador WebDAV.
+- Soporte en listado, descarga, restauración y reportes de WebDAV para archivos integrados desde bóvedas locales (local.gcm), y resumen visible de elementos omitidos tras cada subida o envío.
+
 [3.1.0 | 24-12-2026]
 - Administrador de archivos integrado en bóvedas locales y WebDAV (Windows y Android): creación de carpetas nuevas, renombrado, movimiento instantáneo entre carpetas (sin recifrar ni volver a subir) y borrado de elementos también en bóvedas locales.
 - Barra de búsqueda en Windows y Android tanto en bóveda local (búsqueda en toda la bóveda con ruta relativa) como en WebDAV (filtrado instantáneo en la carpeta actual).

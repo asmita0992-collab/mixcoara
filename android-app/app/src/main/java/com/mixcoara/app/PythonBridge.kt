@@ -33,6 +33,13 @@ class PythonBridge(context: Context) {
     fun list(sessionId: String, directoryId: String = ""): BridgeResult =
         invoke("listar", sessionId, directoryId)
 
+    fun checkUploadExisting(
+        sessionId: String,
+        localPathsJson: String,
+        targetDirId: String = "",
+    ): BridgeResult =
+        invoke("comprobar_existentes_subida", sessionId, localPathsJson, targetDirId)
+
     fun uploadFile(
         sessionId: String,
         localPath: String,
@@ -40,8 +47,9 @@ class PythonBridge(context: Context) {
         targetDirId: String,
         opId: String,
         deleteSource: Boolean = false,
+        deleteSkipped: Boolean = false,
     ): BridgeResult =
-        invoke("subir_archivo", sessionId, localPath, verify, targetDirId, opId, deleteSource)
+        invoke("subir_archivo", sessionId, localPath, verify, targetDirId, opId, deleteSource, deleteSkipped)
 
     fun uploadFolder(
         sessionId: String,
@@ -50,8 +58,26 @@ class PythonBridge(context: Context) {
         targetDirId: String,
         opId: String,
         deleteSource: Boolean = false,
+        deleteSkipped: Boolean = false,
     ): BridgeResult =
-        invoke("subir_carpeta", sessionId, localPath, verify, targetDirId, opId, deleteSource)
+        invoke("subir_carpeta", sessionId, localPath, verify, targetDirId, opId, deleteSource, deleteSkipped)
+
+    fun uploadLocalVaultRaw(
+        config: VaultConfig,
+        localVaultPath: String,
+        remoteFolder: String,
+        opId: String,
+    ): BridgeResult =
+        invoke("subir_boveda_local_raw", config.toJson(), localVaultPath, remoteFolder, privateDir, downloadDir, opId)
+
+    fun integrateLocalVault(
+        cloudSessionId: String,
+        localSessionId: String,
+        targetDirId: String,
+        rootFolderName: String,
+        opId: String,
+    ): BridgeResult =
+        invoke("integrar_boveda_local", cloudSessionId, localSessionId, targetDirId, rootFolderName, opId)
 
     fun downloadSelection(
         sessionId: String,
