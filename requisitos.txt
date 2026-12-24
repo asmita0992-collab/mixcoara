@@ -4,3 +4,7 @@ pycryptodomex>=3.20.0
 requests>=2.31.0
 certifi>=2024.0.0
 pyinstaller>=6.0.0
+winrt-runtime>=2.0.0; sys_platform == 'win32'
+winrt-Windows.Foundation>=2.0.0; sys_platform == 'win32'
+winrt-Windows.Storage.Streams>=2.0.0; sys_platform == 'win32'
+winrt-Windows.Security.Credentials>=2.0.0; sys_platform == 'win32'

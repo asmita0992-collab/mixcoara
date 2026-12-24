@@ -1,4 +1,4 @@
-# Mixcoara (v3.0.0)
+# Mixcoara (v3.1.0)
 
 Aplicación privada de bóveda cifrada personal disponible para **Android** (Jetpack Compose + Chaquopy) y **Windows** (escritorio ligero con CustomTkinter). Ambas plataformas comparten exactamente el mismo núcleo criptográfico en Python (`android-app/app/src/main/python/`), garantizando compatibilidad total entre tus bóvedas en la nube y locales.
 
@@ -38,8 +38,9 @@ No está planteada para tiendas ni repositorios públicos. En Android, el acceso
 4. **Pestaña Configuración y Seguridad**:
    - Cambio de frase segura sin recifrar archivos (reenvuelve la misma llave maestra).
    - Regeneración de clave de recuperación Base32 y actualización verificada del encabezado.
-   - Reporte exportable `.txt` de la bóveda (árbol de carpetas y tabla UUID → ruta lógica).
+   - Reporte exportable `.txt` de la bóveda (árbol de carpetas y tabla UUID → ruta lógica) y reportes automáticos por operación (importaciones/exportaciones locales y WebDAV) en `Descargas/Mixcoara/reportes/operaciones/`.
    - En Android: desbloqueo biométrico nativo con `BiometricPrompt` y Android KeyStore.
+   - En Windows: desbloqueo rápido opcional con **Windows Hello** (PIN/biometría) o **PIN de la app** (6-12 dígitos, 5 fallos lo borran), protegido con AES-GCM + DPAPI, manteniendo siempre la contraseña maestra como raíz.
    - Selector de los **8 temas visuales oficiales** de Mixcoara (*Mixcoara*, *Mixco noche*, *Mixco día*, *Mixco oscuridad*, *Mixco esmeralda*, *Mixco ámbar*, *Mixco violeta* y *Mixco grafito*).
    - Limpieza manual de temporales.
 
@@ -69,10 +70,12 @@ pip install -r requisitos.txt
 python desktop-app\run.py
 ```
 
-### Generar el ejecutable portable `Mixcoara.exe`
+### Generar el ejecutable `Mixcoara.exe` y el instalador `Mixcoara-Setup-X.Y.Z.exe`
 ```powershell
 powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 ```
-El ejecutable queda en `desktop-app\dist\Mixcoara\Mixcoara.exe`.
+- Ejecutable portable: `desktop-app\dist\Mixcoara\Mixcoara.exe`
+- Instalador (requiere Inno Setup 6 / `ISCC.exe`): `desktop-app\dist\installer\Mixcoara-Setup-3.1.0.exe` (usar `-SkipInstaller` para omitirlo; `-CertPath` / `-CertPass` para firma opcional con `signtool`).
+- Salidas por defecto en la carpeta real de Descargas del usuario (incluyendo redirecciones a OneDrive): `Descargas\Mixcoara\{Descifrados, reportes, .temporales}`.
 
 ![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/asmita0992-collab/mixcoara?utm_source=oss&utm_medium=github&utm_campaign=asmita0992-collab%2Fmixcoara&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)
