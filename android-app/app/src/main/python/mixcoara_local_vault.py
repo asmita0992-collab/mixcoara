@@ -470,12 +470,16 @@ def move_entries(sid, entry="", entries=None, target_parent=""):
     return {"moved": moved}
 
 
-def delete_entry(sid, entry=""):
+def delete_entry(sid, entry="", entries=None):
     s = _session(sid)
     _check_not_busy(s)
+    ids = list(entries) if entries else ([entry] if entry else [])
+    if not ids:
+        raise VaultError("Selecciona al menos un elemento para borrar.")
     nodes = copy.deepcopy(s["nodes"])
-    target = next((n for n in nodes if n["id"] == entry), None)
-    if target is None:
+    by_id = {n["id"]: n for n in nodes}
+    roots = [by_id[eid] for eid in dict.fromkeys(ids) if eid in by_id]
+    if not roots:
         raise VaultError("Elemento no encontrado.")
     to_remove = set()
     def _collect(nid):
@@ -483,7 +487,8 @@ def delete_entry(sid, entry=""):
         for n in nodes:
             if n["parent"] == nid and n["id"] not in to_remove:
                 _collect(n["id"])
-    _collect(entry)
+    for r in roots:
+        _collect(r["id"])
     remaining = [n for n in nodes if n["id"] not in to_remove]
     removed_files = [n["id"] for n in nodes if n["id"] in to_remove and not n["dir"]]
     _save(s, remaining)
@@ -494,7 +499,8 @@ def delete_entry(sid, entry=""):
         except OSError:
             pass
     if _reg is not None:
-        _reg.info("local_delete_ok", nombre=target["name"], eliminados=len(to_remove))
+        label = roots[0]["name"] if len(roots) == 1 else f"{len(roots)} elementos"
+        _reg.info("local_delete_ok", nombre=label, eliminados=len(to_remove))
     return {"deleted": len(to_remove)}
 
 def close(sid):
@@ -665,13 +671,37 @@ def _safe_export(name):
         clean = "_" + clean
     return clean
 
-def _export(s, ident, output, op):
+def _export(s, ident, output, op, entries=None):
     nodes={n["id"]:n for n in s["nodes"]}
-    root=nodes.get(ident)
-    if not root: raise VaultError("Elemento no válido.")
+    raw_ids=list(entries) if entries else ([ident] if ident else [])
+    if not raw_ids: raise VaultError("Selecciona al menos un elemento para exportar.")
+    dedup_ids=list(dict.fromkeys(raw_ids))
+    for eid in dedup_ids:
+        if eid not in nodes: raise VaultError("Elemento no válido.")
+    id_set=set(dedup_ids)
+    def _has_selected_ancestor(eid):
+        cur=nodes[eid].get("parent") or ""
+        seen={eid}
+        while cur and cur in nodes and cur not in seen:
+            if cur in id_set: return True
+            seen.add(cur)
+            cur=nodes[cur].get("parent") or ""
+        return False
+    roots=[nodes[eid] for eid in dedup_ids if not _has_selected_ancestor(eid)]
     out=Path(output).expanduser().resolve(strict=True)
     if not out.is_dir() or out == s["path"] or s["path"] in out.parents:
         raise VaultError("El destino debe ser una carpeta fuera de la bóveda.")
+    root_names=[]
+    seen_names=set()
+    for root in roots:
+        rname=_safe_export(root["name"])
+        if rname.casefold() in seen_names:
+            raise VaultError(f"Hay más de un elemento llamado «{rname}» en la selección.")
+        seen_names.add(rname.casefold())
+        target=out/rname
+        if target.exists():
+            raise VaultError(f"El destino «{rname}» ya existe. Elige otra carpeta; no se sobrescribe.")
+        root_names.append((root, rname, target))
     chosen=[]
     def collect(n, rel):
         safe_n = _safe_export(n["name"])
@@ -679,12 +709,10 @@ def _export(s, ident, output, op):
         if n["dir"]:
             for child in s["nodes"]:
                 if child["parent"] == n["id"]: collect(child, rel/safe_n)
-    collect(root,Path())
+    for root, _rname, _target in root_names:
+        collect(root,Path())
     total=sum(n["size"] for n,_ in chosen if not n["dir"])
     if shutil.disk_usage(out).free < total+1024*1024: raise VaultError("Espacio insuficiente para exportar.")
-    root_name = _safe_export(root["name"])
-    target=out/root_name
-    if target.exists(): raise VaultError("El destino ya existe. Elige otra carpeta; no se sobrescribe.")
     work=out/(".mixcoara-export-"+_id()); work.mkdir()
     _phase(op,"Descifrando y verificando",total)
     try:
@@ -700,17 +728,22 @@ def _export(s, ident, output, op):
                 if _fechas is not None and n.get("mtime"):
                     _fechas.preservar_fechas(float(n["mtime"]), dest)
                 op["files"]+=1
-                _rep_item(op,"OK",n["name"],str(target.parent/rel),n["id"],n["size"])
+                _rep_item(op,"OK",n["name"],str(out/rel),n["id"],n["size"])
         _check(op)
-        if target.exists(): raise VaultError("El destino ya existe; no se sobrescribe.")
-        os.replace(work/root_name,target)
+        for _root, rname, target in root_names:
+            if target.exists(): raise VaultError(f"El destino «{rname}» ya existe; no se sobrescribe.")
+        for _root, rname, target in root_names:
+            os.replace(work/rname,target)
+        dest_log = str(root_names[0][2]) if len(root_names) == 1 else str(out)
         if _reg is not None:
-            _reg.info("local_export_ok", boveda=str(s["path"]), destino=str(target), archivos=op["files"])
-        return {"message":"Copia descifrada exportada: "+str(target)}
+            _reg.info("local_export_ok", boveda=str(s["path"]), destino=dest_log, archivos=op["files"], elementos=len(root_names))
+        if len(root_names) == 1:
+            return {"message":"Copia descifrada exportada: "+str(root_names[0][2])}
+        return {"message":f"Copia descifrada exportada ({len(root_names)} elementos, {op['files']} archivos): {out}"}
     finally:
         if work.exists(): shutil.rmtree(work)
 
-def start(sid, kind, source="", parent="", entry="", output="", sources=None, delete_source=False):
+def start(sid, kind, source="", parent="", entry="", output="", sources=None, entries=None, delete_source=False):
     s=_session(sid)
     if kind not in ("import","export"): raise VaultError("Operación no válida.")
     if any(x["path"]==s["path"] and x["busy"] for x in _sessions.values()):
@@ -730,7 +763,7 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None, de
     def run():
         err=""
         try:
-            op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source)) if kind=="import" else _export(s,entry,output,op)
+            op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source)) if kind=="import" else _export(s,entry,output,op,entries=entries)
         except Exception as e:
             err=str(e) or type(e).__name__; op["error"]=err
             if _reg is not None and not op["cancel"]:

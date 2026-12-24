@@ -97,6 +97,7 @@ class MixcoaraDesktopApp(ctk.CTk):
         self.local_parent: str = ""
         self.local_crumbs: List[Tuple[str, str]] = []
         self.local_entries: List[Dict[str, Any]] = []
+        self.local_selected_ids: set[str] = set()
         self.local_visible: bool = False
         self.local_legacy_mode: bool = False
         self.local_search_query: str = ""
@@ -481,6 +482,7 @@ class MixcoaraDesktopApp(ctk.CTk):
             self.cloud_selected_ids.clear()
         if tab_id != "LOCAL_VAULT":
             self.local_visible = False
+            self.local_selected_ids.clear()
         self.active_tab = tab_id
         self._render_root()
 
@@ -538,6 +540,7 @@ class MixcoaraDesktopApp(ctk.CTk):
         self.local_parent = ""
         self.local_crumbs = []
         self.local_entries = []
+        self.local_selected_ids.clear()
         self.local_visible = False
         self.local_search_query = ""
         if rerender and self.section == "workspace":

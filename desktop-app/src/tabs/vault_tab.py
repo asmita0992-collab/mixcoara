@@ -5,12 +5,17 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 from tkinter import filedialog
-from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import customtkinter as ctk
 
 from .. import backend, paths, quick_unlock
 from ..quick_unlock_ui import attempt_quick_unlock, offer_hello_if_needed
+from ..selection_helpers import (
+    ExplorerSelectionController,
+    is_text_input_focused,
+    popup_context_menu,
+)
 from ..secure_store import VaultConfig
 from ..widgets import (
     BaseModal,
@@ -440,6 +445,12 @@ class VaultTab(ctk.CTkFrame):
         super().__init__(master, fg_color=app.theme.background, corner_radius=0)
         self.app = app
         self._busy_local = False
+        self._sel = ExplorerSelectionController(
+            self.app.cloud_selected_ids, on_change=self._refresh_selection_bar
+        )
+        self._sel_bar_holder: Optional[ctk.CTkFrame] = None
+        self._bound_shortcuts: List[Tuple[str, str]] = []
+        self.bind("<Destroy>", self._on_destroy)
         self.render()
         # Si ya hay una conexión guardada y nunca se ha verificado en esta sesión,
         # ofrece/verifica al entrar en la pestaña Bóveda igual que en Android.
@@ -452,7 +463,76 @@ class VaultTab(ctk.CTkFrame):
             self.app.pending_saved_check = False
             self._check_vault(self.app.cloud_config, persist=False)
 
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        self._unbind_shortcuts()
+
+    def _unbind_shortcuts(self) -> None:
+        for seq, funcid in self._bound_shortcuts:
+            try:
+                self.app.unbind(seq, funcid)
+            except Exception:
+                pass
+        self._bound_shortcuts.clear()
+
+    def _bind_explorer_shortcuts(self) -> None:
+        self._unbind_shortcuts()
+        bindings = [
+            ("<Control-a>", self._on_key_select_all),
+            ("<Control-A>", self._on_key_select_all),
+            ("<Escape>", self._on_key_escape),
+            ("<Delete>", self._on_key_delete),
+            ("<F2>", self._on_key_rename),
+        ]
+        for seq, fn in bindings:
+            try:
+                fid = self.app.bind(seq, fn, add="+")
+                if fid:
+                    self._bound_shortcuts.append((seq, fid))
+            except Exception:
+                pass
+
+    def _can_handle_shortcut(self) -> bool:
+        if not self.winfo_exists() or self._busy_local or self.app.is_busy():
+            return False
+        if self.app.cloud_screen != "VAULT" or not self.app.cloud_visible:
+            return False
+        return not is_text_input_focused(self.app)
+
+    def _on_key_select_all(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        self._sel.select_all(self.app.theme)
+        return "break"
+
+    def _on_key_escape(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        if self.app.cloud_selected_ids:
+            self._sel.clear(self.app.theme)
+            return "break"
+        return None
+
+    def _on_key_delete(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        if self.app.cloud_selected_ids:
+            self._confirm_delete()
+            return "break"
+        return None
+
+    def _on_key_rename(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        if len(self.app.cloud_selected_ids) == 1:
+            self._rename_selected()
+            return "break"
+        return None
+
     def render(self) -> None:
+        self._unbind_shortcuts()
+        self._sel_bar_holder = None
         for child in self.winfo_children():
             child.destroy()
 
@@ -1002,6 +1082,12 @@ class VaultTab(ctk.CTkFrame):
             command=self._toggle_visibility,
         ).pack(side="right", padx=6)
 
+        # Barra de selección fija (estilo explorador de archivos)
+        if visible:
+            self._sel_bar_holder = ctk.CTkFrame(self, fg_color=theme.background, corner_radius=0)
+            self._sel_bar_holder.pack(fill="x", padx=24, pady=(10, 0))
+            self._bind_explorer_shortcuts()
+
         scroll = make_scrollable(self, theme)
         scroll.pack(fill="both", expand=True)
         body = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -1066,46 +1152,6 @@ class VaultTab(ctk.CTkFrame):
             state="disabled" if self._busy_local else "normal",
         ).pack(side="left", fill="x", expand=True, padx=(5, 0))
 
-        # Barra de selección (cuando hay elementos marcados)
-        if visible and selected:
-            sel_card = ctk.CTkFrame(
-                body,
-                fg_color=theme.secondary_container,
-                corner_radius=12,
-                border_width=1,
-                border_color=theme.secondary,
-            )
-            sel_card.pack(fill="x", pady=(0, 12))
-            sr = ctk.CTkFrame(sel_card, fg_color="transparent")
-            sr.pack(fill="x", padx=14, pady=10)
-
-            ctk.CTkLabel(
-                sr,
-                text=f"{len(selected)} seleccionado(s)",
-                text_color=theme.on_secondary_container,
-                font=font_body(13, bold=True),
-            ).pack(side="left")
-
-            make_accent_button(
-                sr, theme, text="Descargar", width=102, height=32, command=self._download_selected
-            ).pack(side="right", padx=(6, 0))
-            make_danger_button(
-                sr, theme, text="Borrar", width=76, height=32, command=self._confirm_delete
-            ).pack(side="right", padx=4)
-            make_secondary_button(
-                sr, theme, text="Mover", width=74, height=32, command=self._move_selected
-            ).pack(side="right", padx=4)
-            if len(selected) == 1:
-                make_secondary_button(
-                    sr, theme, text="Renombrar", width=90, height=32, command=self._rename_selected
-                ).pack(side="right", padx=4)
-            make_secondary_button(
-                sr, theme, text="Todo", width=66, height=32, command=self._select_all
-            ).pack(side="right", padx=4)
-            make_secondary_button(
-                sr, theme, text="Limpiar", width=72, height=32, command=self._clear_selection
-            ).pack(side="right", padx=4)
-
         if self._busy_local:
             pb = ctk.CTkProgressBar(body, mode="indeterminate", progress_color=theme.primary)
             pb.pack(fill="x", pady=(0, 12))
@@ -1169,6 +1215,109 @@ class VaultTab(ctk.CTkFrame):
                 state="disabled" if self._busy_local else "normal",
             ).pack(fill="x", pady=(4, 10))
 
+    def _refresh_selection_bar(self) -> None:
+        holder = self._sel_bar_holder
+        if holder is None or not holder.winfo_exists():
+            return
+        for child in holder.winfo_children():
+            child.destroy()
+
+        theme = self.app.theme
+        selected = self._sel.selected_items()
+        count = len(selected)
+        has_items = bool(self._sel.ordered_ids)
+
+        if count > 0:
+            bar = ctk.CTkFrame(
+                holder,
+                fg_color=theme.secondary_container,
+                corner_radius=12,
+                border_width=1,
+                border_color=theme.secondary,
+            )
+            bar.pack(fill="x")
+            row = ctk.CTkFrame(bar, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=8)
+
+            all_var = ctk.BooleanVar(value=self._sel.all_selected())
+            ctk.CTkCheckBox(
+                row,
+                text="",
+                width=24,
+                variable=all_var,
+                command=lambda: self._sel.toggle_select_all(theme),
+                fg_color=theme.primary,
+                hover_color=theme.primary_hover,
+                checkmark_color=theme.on_primary,
+                border_color=theme.border_color,
+            ).pack(side="left", padx=(0, 8))
+
+            ctk.CTkLabel(
+                row,
+                text=self._sel.summary_text(),
+                text_color=theme.on_secondary_container,
+                font=font_body(13, bold=True),
+            ).pack(side="left")
+
+            make_accent_button(
+                row, theme, text="Descargar", width=102, height=32, command=self._download_selected
+            ).pack(side="right", padx=(6, 0))
+            make_danger_button(
+                row, theme, text="Borrar", width=74, height=32, command=self._confirm_delete
+            ).pack(side="right", padx=4)
+            make_secondary_button(
+                row, theme, text="Mover", width=72, height=32, command=self._move_selected
+            ).pack(side="right", padx=4)
+            if count == 1:
+                make_secondary_button(
+                    row, theme, text="Renombrar", width=88, height=32, command=self._rename_selected
+                ).pack(side="right", padx=4)
+            make_secondary_button(
+                row, theme, text="Todo", width=62, height=32, command=self._select_all
+            ).pack(side="right", padx=4)
+            make_secondary_button(
+                row, theme, text="Limpiar", width=70, height=32, command=self._clear_selection
+            ).pack(side="right", padx=4)
+        elif has_items:
+            bar = ctk.CTkFrame(
+                holder,
+                fg_color=theme.card_alt_bg,
+                corner_radius=10,
+                border_width=1,
+                border_color=theme.border_color,
+            )
+            bar.pack(fill="x")
+            row = ctk.CTkFrame(bar, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=6)
+
+            all_var = ctk.BooleanVar(value=False)
+            ctk.CTkCheckBox(
+                row,
+                text="Seleccionar todo",
+                variable=all_var,
+                command=lambda: self._sel.toggle_select_all(theme),
+                text_color=theme.on_surface,
+                fg_color=theme.primary,
+                hover_color=theme.primary_hover,
+                checkmark_color=theme.on_primary,
+                border_color=theme.border_color,
+                font=font_small(12, bold=True),
+            ).pack(side="left")
+
+            ctk.CTkLabel(
+                row,
+                text=f"  ·  {self._sel.summary_text()}",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+            ).pack(side="left")
+
+            ctk.CTkLabel(
+                row,
+                text="Clic · Ctrl+Clic · Shift+Clic · Clic derecho",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+            ).pack(side="right")
+
     def _render_cloud_entries_list(self) -> None:
         holder = getattr(self, "_cloud_list_holder", None)
         if holder is None or not holder.winfo_exists():
@@ -1179,6 +1328,8 @@ class VaultTab(ctk.CTkFrame):
         entries = self.app.cloud_entries
         q = self.app.cloud_search_query.strip().casefold()
         filtered = [e for e in entries if q in str(e.get("name", "")).casefold()] if q else entries
+        self._sel.reset_list(filtered)
+        self._refresh_selection_bar()
 
         # Carpeta vacía o sin coincidencias
         if not self._busy_local and not filtered:
@@ -1230,13 +1381,14 @@ class VaultTab(ctk.CTkFrame):
             text="",
             width=24,
             variable=var,
-            command=lambda i=eid: self._toggle_select(i),
+            command=lambda i=eid: self._sel.handle_checkbox_toggle(i, self.app.theme),
             fg_color=theme.primary,
             hover_color=theme.primary_hover,
             checkmark_color=theme.on_primary,
             border_color=theme.border_color,
         )
         chk.pack(side="left", padx=(0, 8))
+        self._sel.register_row(eid, card, var)
 
         badge = ctk.CTkLabel(
             row,
@@ -1280,15 +1432,32 @@ class VaultTab(ctk.CTkFrame):
                 command=lambda e=entry: self._open_folder(e),
             ).pack(side="right", padx=(8, 0))
 
-        def _click(_event=None) -> None:
+        for w in (card, row, info, name_lbl, sub_lbl, badge):
+            w.bind("<Button-1>", lambda e, i=eid: self._sel.handle_row_click(i, e, self.app.theme))
+            w.bind("<Button-3>", lambda e, i=eid: self._show_item_context_menu(i, e))
             if is_dir:
-                self._open_folder(entry)
-            else:
-                self._toggle_select(eid)
-
-        for w in (info, name_lbl, sub_lbl, badge):
-            w.bind("<Button-1>", _click)
+                w.bind("<Double-Button-1>", lambda _e, it=entry: self._open_folder(it))
             w.configure(cursor="hand2")
+
+    def _show_item_context_menu(self, eid: str, event) -> None:
+        self._sel.handle_right_click(eid, self.app.theme)
+        selected = self._sel.selected_items()
+        if not selected:
+            return
+        menu_items: List[Any] = []
+        if len(selected) == 1 and bool(selected[0].get("is_directory")):
+            menu_items.append(("Abrir carpeta", lambda it=selected[0]: self._open_folder(it)))
+            menu_items.append(None)
+        suffix = "" if len(selected) == 1 else f" ({len(selected)})"
+        menu_items.append((f"Descargar{suffix}", self._download_selected))
+        menu_items.append((f"Mover{suffix}", self._move_selected))
+        if len(selected) == 1:
+            menu_items.append(("Renombrar (F2)", self._rename_selected))
+        menu_items.append((f"Borrar{suffix} (Supr)", self._confirm_delete))
+        menu_items.append(None)
+        menu_items.append(("Seleccionar todo (Ctrl+A)", self._select_all))
+        menu_items.append(("Limpiar selección (Esc)", self._clear_selection))
+        popup_context_menu(self, event, self.app.theme, menu_items)
 
     # ------------------------------------------------------------------
     # Acciones del explorador
@@ -1303,19 +1472,13 @@ class VaultTab(ctk.CTkFrame):
         self.render()
 
     def _toggle_select(self, entry_id: str) -> None:
-        if entry_id in self.app.cloud_selected_ids:
-            self.app.cloud_selected_ids.remove(entry_id)
-        else:
-            self.app.cloud_selected_ids.add(entry_id)
-        self.render()
+        self._sel.handle_checkbox_toggle(entry_id, self.app.theme)
 
     def _select_all(self) -> None:
-        self.app.cloud_selected_ids = {str(e["id"]) for e in self.app.cloud_entries}
-        self.render()
+        self._sel.select_all(self.app.theme)
 
     def _clear_selection(self) -> None:
-        self.app.cloud_selected_ids.clear()
-        self.render()
+        self._sel.clear(self.app.theme)
 
     def _open_folder(self, entry: Dict[str, Any]) -> None:
         sid = self.app.cloud_session_id

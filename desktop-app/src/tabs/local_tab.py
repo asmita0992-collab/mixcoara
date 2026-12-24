@@ -5,12 +5,17 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 from tkinter import filedialog
-from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import customtkinter as ctk
 
 from .. import backend, paths, quick_unlock
 from ..quick_unlock_ui import attempt_quick_unlock, offer_hello_if_needed
+from ..selection_helpers import (
+    ExplorerSelectionController,
+    is_text_input_focused,
+    popup_context_menu,
+)
 from ..widgets import (
     BaseModal,
     ConfirmModal,
@@ -26,6 +31,7 @@ from ..widgets import (
     font_mono,
     font_small,
     font_title,
+    make_accent_button,
     make_card,
     make_danger_button,
     make_entry,
@@ -461,10 +467,15 @@ class _LocalExportModal(BaseModal):
         self,
         master,
         app: "MixcoaraDesktopApp",
-        item: Dict[str, Any],
+        items: List[Dict[str, Any]],
         on_submit: Callable[[str], None],
     ) -> None:
-        super().__init__(master, app.theme, "Exportar copia descifrada", width=520, height=265)
+        title = (
+            "Exportar copia descifrada"
+            if len(items) == 1
+            else f"Exportar {len(items)} elementos descifrados"
+        )
+        super().__init__(master, app.theme, title, width=520, height=265)
         theme = app.theme
         default_dir = str(paths.decrypted_dir())
 
@@ -473,14 +484,19 @@ class _LocalExportModal(BaseModal):
 
         ctk.CTkLabel(
             box,
-            text="Exportar copia descifrada",
+            text=title,
             text_color=theme.primary,
             font=font_title(17, bold=True),
             anchor="w",
         ).pack(fill="x")
+        subtitle = (
+            f"«{items[0]['name']}»: la copia exportada quedará SIN cifrar fuera de la bóveda. No sobrescribe destinos existentes."
+            if len(items) == 1
+            else f"Se exportarán {len(items)} elementos SIN cifrar en la carpeta elegida. No sobrescribe destinos existentes."
+        )
         ctk.CTkLabel(
             box,
-            text=f"«{item['name']}»: la copia exportada quedará SIN cifrar fuera de la bóveda. No sobrescribe destinos existentes.",
+            text=subtitle,
             text_color=theme.on_surface_variant,
             font=font_small(12),
             anchor="w",
@@ -534,9 +550,84 @@ class LocalTab(ctk.CTkFrame):
         self._busy_local = False
         self._active_op_id = ""
         self._progress_modal: Optional[ProgressModal] = None
+        self._sel = ExplorerSelectionController(
+            self.app.local_selected_ids, on_change=self._refresh_selection_bar
+        )
+        self._sel_bar_holder: Optional[ctk.CTkFrame] = None
+        self._bound_shortcuts: List[Tuple[str, str]] = []
+        self.bind("<Destroy>", self._on_destroy)
         self.render()
 
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        self._unbind_shortcuts()
+
+    def _unbind_shortcuts(self) -> None:
+        for seq, funcid in self._bound_shortcuts:
+            try:
+                self.app.unbind(seq, funcid)
+            except Exception:
+                pass
+        self._bound_shortcuts.clear()
+
+    def _bind_explorer_shortcuts(self) -> None:
+        self._unbind_shortcuts()
+        bindings = [
+            ("<Control-a>", self._on_key_select_all),
+            ("<Control-A>", self._on_key_select_all),
+            ("<Escape>", self._on_key_escape),
+            ("<Delete>", self._on_key_delete),
+            ("<F2>", self._on_key_rename),
+        ]
+        for seq, fn in bindings:
+            try:
+                fid = self.app.bind(seq, fn, add="+")
+                if fid:
+                    self._bound_shortcuts.append((seq, fid))
+            except Exception:
+                pass
+
+    def _can_handle_shortcut(self) -> bool:
+        if not self.winfo_exists() or self._busy_local or self.app.is_busy():
+            return False
+        if not self.app.local_session_id or not self.app.local_visible:
+            return False
+        return not is_text_input_focused(self.app)
+
+    def _on_key_select_all(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        self._sel.select_all(self.app.theme)
+        return "break"
+
+    def _on_key_escape(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        if self.app.local_selected_ids:
+            self._sel.clear(self.app.theme)
+            return "break"
+        return None
+
+    def _on_key_delete(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        if self.app.local_selected_ids:
+            self._confirm_delete_selected()
+            return "break"
+        return None
+
+    def _on_key_rename(self, _event=None):
+        if not self._can_handle_shortcut():
+            return None
+        if len(self.app.local_selected_ids) == 1:
+            self._rename_selected()
+            return "break"
+        return None
+
     def render(self) -> None:
+        self._unbind_shortcuts()
+        self._sel_bar_holder = None
         for child in self.winfo_children():
             child.destroy()
 
@@ -794,6 +885,7 @@ class LocalTab(ctk.CTkFrame):
                 self.app.local_path = stored_path
                 self.app.local_parent = ""
                 self.app.local_crumbs = []
+                self.app.local_selected_ids.clear()
                 self.app.local_visible = False
                 self.app.local_search_query = ""
                 self._reload_entries()
@@ -883,6 +975,12 @@ class LocalTab(ctk.CTkFrame):
             height=34,
             command=self._toggle_visibility,
         ).pack(side="right", padx=6)
+
+        # Barra de selección fija (estilo explorador de archivos)
+        if visible:
+            self._sel_bar_holder = ctk.CTkFrame(self, fg_color=theme.background, corner_radius=0)
+            self._sel_bar_holder.pack(fill="x", padx=24, pady=(10, 0))
+            self._bind_explorer_shortcuts()
 
         scroll = make_scrollable(self, theme)
         scroll.pack(fill="both", expand=True)
@@ -1004,6 +1102,139 @@ class LocalTab(ctk.CTkFrame):
         else:
             self._render_local_entries_list(entries, is_search=False)
 
+    def _refresh_selection_bar(self) -> None:
+        holder = self._sel_bar_holder
+        if holder is None or not holder.winfo_exists():
+            return
+        for child in holder.winfo_children():
+            child.destroy()
+
+        theme = self.app.theme
+        selected = self._sel.selected_items()
+        count = len(selected)
+        has_items = bool(self._sel.ordered_ids)
+
+        if count > 0:
+            bar = ctk.CTkFrame(
+                holder,
+                fg_color=theme.secondary_container,
+                corner_radius=12,
+                border_width=1,
+                border_color=theme.secondary,
+            )
+            bar.pack(fill="x")
+            row = ctk.CTkFrame(bar, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=8)
+
+            all_var = ctk.BooleanVar(value=self._sel.all_selected())
+            ctk.CTkCheckBox(
+                row,
+                text="",
+                width=24,
+                variable=all_var,
+                command=lambda: self._sel.toggle_select_all(theme),
+                fg_color=theme.primary,
+                hover_color=theme.primary_hover,
+                checkmark_color=theme.on_primary,
+                border_color=theme.border_color,
+            ).pack(side="left", padx=(0, 8))
+
+            ctk.CTkLabel(
+                row,
+                text=self._sel.summary_text(),
+                text_color=theme.on_secondary_container,
+                font=font_body(13, bold=True),
+            ).pack(side="left")
+
+            make_accent_button(
+                row,
+                theme,
+                text="Exportar",
+                width=92,
+                height=32,
+                command=self._export_selected,
+            ).pack(side="right", padx=(6, 0))
+            make_danger_button(
+                row,
+                theme,
+                text="Borrar",
+                width=74,
+                height=32,
+                command=self._confirm_delete_selected,
+            ).pack(side="right", padx=4)
+            make_secondary_button(
+                row,
+                theme,
+                text="Mover",
+                width=72,
+                height=32,
+                command=self._move_selected,
+            ).pack(side="right", padx=4)
+            if count == 1:
+                make_secondary_button(
+                    row,
+                    theme,
+                    text="Renombrar",
+                    width=88,
+                    height=32,
+                    command=self._rename_selected,
+                ).pack(side="right", padx=4)
+            make_secondary_button(
+                row,
+                theme,
+                text="Todo",
+                width=62,
+                height=32,
+                command=lambda: self._sel.select_all(theme),
+            ).pack(side="right", padx=4)
+            make_secondary_button(
+                row,
+                theme,
+                text="Limpiar",
+                width=70,
+                height=32,
+                command=lambda: self._sel.clear(theme),
+            ).pack(side="right", padx=4)
+        elif has_items:
+            bar = ctk.CTkFrame(
+                holder,
+                fg_color=theme.card_alt_bg,
+                corner_radius=10,
+                border_width=1,
+                border_color=theme.border_color,
+            )
+            bar.pack(fill="x")
+            row = ctk.CTkFrame(bar, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=6)
+
+            all_var = ctk.BooleanVar(value=False)
+            ctk.CTkCheckBox(
+                row,
+                text="Seleccionar todo",
+                variable=all_var,
+                command=lambda: self._sel.toggle_select_all(theme),
+                text_color=theme.on_surface,
+                fg_color=theme.primary,
+                hover_color=theme.primary_hover,
+                checkmark_color=theme.on_primary,
+                border_color=theme.border_color,
+                font=font_small(12, bold=True),
+            ).pack(side="left")
+
+            ctk.CTkLabel(
+                row,
+                text=f"  ·  {self._sel.summary_text()}",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+            ).pack(side="left")
+
+            ctk.CTkLabel(
+                row,
+                text="Clic · Ctrl+Clic · Shift+Clic · Clic derecho",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+            ).pack(side="right")
+
     def _render_local_entries_list(self, entries: List[Dict[str, Any]], is_search: bool = False) -> None:
         holder = getattr(self, "_local_list_holder", None)
         if holder is None or not holder.winfo_exists():
@@ -1011,6 +1242,8 @@ class LocalTab(ctk.CTkFrame):
         for child in holder.winfo_children():
             child.destroy()
         theme = self.app.theme
+        self._sel.reset_list(entries)
+        self._refresh_selection_bar()
 
         if not entries:
             empty = make_card(holder, theme, alt=True)
@@ -1038,11 +1271,35 @@ class LocalTab(ctk.CTkFrame):
 
     def _render_local_item(self, parent: ctk.CTkFrame, item: Dict[str, Any], show_rel: bool = False) -> None:
         theme = self.app.theme
+        eid = str(item["id"])
         is_dir = bool(item.get("dir"))
-        card = make_card(parent, theme)
+        is_sel = eid in self.app.local_selected_ids
+
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=theme.secondary_container if is_sel else theme.card_bg,
+            corner_radius=12,
+            border_width=1,
+            border_color=theme.secondary if is_sel else theme.border_color,
+        )
         card.pack(fill="x", pady=4)
         row = ctk.CTkFrame(card, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=10)
+        row.pack(fill="x", padx=12, pady=10)
+
+        var = ctk.BooleanVar(value=is_sel)
+        chk = ctk.CTkCheckBox(
+            row,
+            text="",
+            width=24,
+            variable=var,
+            command=lambda i=eid: self._sel.handle_checkbox_toggle(i, self.app.theme),
+            fg_color=theme.primary,
+            hover_color=theme.primary_hover,
+            checkmark_color=theme.on_primary,
+            border_color=theme.border_color,
+        )
+        chk.pack(side="left", padx=(0, 8))
+        self._sel.register_row(eid, card, var)
 
         badge = ctk.CTkLabel(
             row,
@@ -1085,7 +1342,7 @@ class LocalTab(ctk.CTkFrame):
             text="Borrar",
             width=66,
             height=30,
-            command=lambda it=item: self._confirm_delete_local(it),
+            command=lambda it=item: self._confirm_delete_local([it]),
         ).pack(side="right", padx=(4, 0))
 
         make_secondary_button(
@@ -1103,7 +1360,7 @@ class LocalTab(ctk.CTkFrame):
             text="Mover",
             width=64,
             height=30,
-            command=lambda it=item: self._move_local_item(it),
+            command=lambda it=item: self._move_local_items([it]),
         ).pack(side="right", padx=(4, 0))
 
         make_secondary_button(
@@ -1112,7 +1369,7 @@ class LocalTab(ctk.CTkFrame):
             text="Exportar",
             width=76,
             height=30,
-            command=lambda it=item: self._open_export(it),
+            command=lambda it=item: self._open_export([it]),
         ).pack(side="right", padx=(4, 0))
 
         if is_dir:
@@ -1125,15 +1382,40 @@ class LocalTab(ctk.CTkFrame):
                 command=lambda it=item: self._enter_dir(it),
             ).pack(side="right")
 
-            for w in (info, name_lbl, sub_lbl, badge):
-                w.bind("<Button-1>", lambda _e, it=item: self._enter_dir(it))
-                w.configure(cursor="hand2")
+        for w in (card, row, info, name_lbl, sub_lbl, badge):
+            w.bind("<Button-1>", lambda e, i=eid: self._sel.handle_row_click(i, e, self.app.theme))
+            w.bind("<Button-3>", lambda e, i=eid: self._show_item_context_menu(i, e))
+            if is_dir:
+                w.bind("<Double-Button-1>", lambda _e, it=item: self._enter_dir(it))
+            w.configure(cursor="hand2")
+
+    def _show_item_context_menu(self, eid: str, event) -> None:
+        self._sel.handle_right_click(eid, self.app.theme)
+        selected = self._sel.selected_items()
+        if not selected:
+            return
+        menu_items: List[Any] = []
+        if len(selected) == 1 and bool(selected[0].get("dir")):
+            menu_items.append(("Abrir carpeta", lambda it=selected[0]: self._enter_dir(it)))
+            menu_items.append(None)
+        suffix = "" if len(selected) == 1 else f" ({len(selected)})"
+        menu_items.append((f"Exportar{suffix}", self._export_selected))
+        menu_items.append((f"Mover{suffix}", self._move_selected))
+        if len(selected) == 1:
+            menu_items.append(("Renombrar (F2)", self._rename_selected))
+        menu_items.append((f"Borrar{suffix} (Supr)", self._confirm_delete_selected))
+        menu_items.append(None)
+        menu_items.append(("Seleccionar todo (Ctrl+A)", lambda: self._sel.select_all(self.app.theme)))
+        menu_items.append(("Limpiar selección (Esc)", lambda: self._sel.clear(self.app.theme)))
+        popup_context_menu(self, event, self.app.theme, menu_items)
 
     def _toggle_visibility(self) -> None:
         self.app.local_visible = not self.app.local_visible
+        self.app.local_selected_ids.clear()
         self.render()
 
     def _enter_dir(self, item: Dict[str, Any]) -> None:
+        self.app.local_selected_ids.clear()
         self.app.local_parent = str(item["id"])
         self.app.local_crumbs.append((str(item["id"]), str(item["name"])))
         self._reload_entries()
@@ -1141,6 +1423,7 @@ class LocalTab(ctk.CTkFrame):
     def _go_up(self) -> None:
         if not self.app.local_crumbs:
             return
+        self.app.local_selected_ids.clear()
         self.app.local_crumbs.pop()
         self.app.local_parent = self.app.local_crumbs[-1][0] if self.app.local_crumbs else ""
         self._reload_entries()
@@ -1211,9 +1494,29 @@ class LocalTab(ctk.CTkFrame):
             on_submit=_submit,
         )
 
-    def _move_local_item(self, item: Dict[str, Any]) -> None:
+    def _rename_selected(self) -> None:
+        selected = self._sel.selected_items()
+        if len(selected) == 1:
+            self._rename_local_item(selected[0])
+
+    def _move_selected(self) -> None:
+        selected = self._sel.selected_items()
+        if selected:
+            self._move_local_items(selected)
+
+    def _confirm_delete_selected(self) -> None:
+        selected = self._sel.selected_items()
+        if selected:
+            self._confirm_delete_local(selected)
+
+    def _export_selected(self) -> None:
+        selected = self._sel.selected_items()
+        if selected:
+            self._open_export(selected)
+
+    def _move_local_items(self, items: List[Dict[str, Any]]) -> None:
         sid = self.app.local_session_id
-        if not sid or self._busy_local:
+        if not sid or not items or self._busy_local:
             return
 
         def _worker_dirs() -> None:
@@ -1224,30 +1527,38 @@ class LocalTab(ctk.CTkFrame):
                     MessageModal(self.app, self.app.theme, "Error", msg, is_error=True)
                     return
                 dirs = list(data.get("dirs") or [])
-                excl = {str(item["id"])} if item.get("dir") else set()
+                excl = {str(it["id"]) for it in items if it.get("dir")}
+                ids = [str(it["id"]) for it in items]
 
                 def _do_move(target_parent: str) -> None:
                     def _w() -> None:
                         ok_m, _dm, msg_m = backend.local_dispatch(
                             "move",
-                            {"sid": sid, "entry": str(item["id"]), "target_parent": target_parent},
+                            {"sid": sid, "entries": ids, "target_parent": target_parent},
                         )
 
                         def _done_m() -> None:
                             if not ok_m:
                                 MessageModal(self.app, self.app.theme, "No se pudo mover", msg_m, is_error=True)
                             else:
+                                self.app.local_selected_ids.clear()
                                 self._reload_entries()
 
                         self.app.run_on_ui(_done_m)
 
                     threading.Thread(target=_w, daemon=True).start()
 
+                title = "Mover elemento" if len(items) == 1 else f"Mover {len(items)} elementos"
+                subtitle = (
+                    f"Elige la carpeta destino para «{items[0]['name']}»:"
+                    if len(items) == 1
+                    else f"Elige la carpeta destino para los {len(items)} elementos seleccionados:"
+                )
                 FolderPickerModal(
                     self.app,
                     self.app.theme,
-                    title="Mover elemento",
-                    subtitle=f"Elige la carpeta destino para «{item['name']}»:",
+                    title=title,
+                    subtitle=subtitle,
                     dirs=dirs,
                     exclude_ids=excl,
                     on_select=_do_move,
@@ -1257,30 +1568,45 @@ class LocalTab(ctk.CTkFrame):
 
         threading.Thread(target=_worker_dirs, daemon=True).start()
 
-    def _confirm_delete_local(self, item: Dict[str, Any]) -> None:
+    def _confirm_delete_local(self, items: List[Dict[str, Any]]) -> None:
         sid = self.app.local_session_id
-        if not sid or self._busy_local:
+        if not sid or not items or self._busy_local:
             return
+        ids = [str(it["id"]) for it in items]
 
         def _do_delete() -> None:
             def _worker() -> None:
-                ok, _data, msg = backend.local_dispatch("delete", {"sid": sid, "entry": str(item["id"])})
+                ok, _data, msg = backend.local_dispatch("delete", {"sid": sid, "entries": ids})
 
                 def _done() -> None:
                     if not ok:
                         MessageModal(self.app, self.app.theme, "No se pudo borrar", msg, is_error=True)
                     else:
+                        self.app.local_selected_ids.clear()
                         self._reload_entries()
 
                 self.app.run_on_ui(_done)
 
             threading.Thread(target=_worker, daemon=True).start()
 
+        if len(items) == 1:
+            msg = (
+                f"Se eliminará «{items[0]['name']}» de la bóveda local "
+                "(y su contenido si es carpeta). Esta acción no se puede deshacer."
+            )
+        else:
+            preview = ", ".join(str(it["name"]) for it in items[:4])
+            if len(items) > 4:
+                preview += f" y {len(items) - 4} más"
+            msg = (
+                f"Se eliminarán {len(items)} elementos de la bóveda local ({preview}) "
+                "junto con el contenido de las carpetas seleccionadas. Esta acción no se puede deshacer."
+            )
         ConfirmModal(
             self.app,
             self.app.theme,
             title="Borrar de la bóveda local",
-            message=f"Se eliminará «{item['name']}» de la bóveda local (y su contenido si es carpeta). Esta acción no se puede deshacer.",
+            message=msg,
             confirm_text="Borrar",
             danger=True,
             on_confirm=_do_delete,
@@ -1301,13 +1627,19 @@ class LocalTab(ctk.CTkFrame):
             on_submit=lambda srcs, delete_src: self._start_local_op("import", sources=srcs, delete_source=delete_src),
         )
 
-    def _open_export(self, item: Dict[str, Any]) -> None:
+    def _open_export(self, items: List[Dict[str, Any]]) -> None:
+        if not items:
+            return
+        ids = [str(it["id"]) for it in items]
         _LocalExportModal(
             self.app,
             self.app,
-            item=item,
+            items=items,
             on_submit=lambda out_dir: self._start_local_op(
-                "export", entry=str(item["id"]), output=out_dir
+                "export",
+                entry=ids[0] if len(ids) == 1 else "",
+                entries=ids if len(ids) > 1 else None,
+                output=out_dir,
             ),
         )
 
@@ -1316,6 +1648,7 @@ class LocalTab(ctk.CTkFrame):
         kind: str,
         source: str = "",
         entry: str = "",
+        entries: Optional[List[str]] = None,
         output: str = "",
         sources: Optional[List[str]] = None,
         delete_source: bool = False,
@@ -1354,6 +1687,8 @@ class LocalTab(ctk.CTkFrame):
             }
             if sources:
                 payload["sources"] = sources
+            if entries:
+                payload["entries"] = entries
             ok, data, msg = backend.local_dispatch("start", payload)
 
             def _after_launch() -> None:
