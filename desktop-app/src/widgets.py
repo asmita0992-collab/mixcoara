@@ -306,12 +306,14 @@ class BaseModal(ctk.CTkToplevel):
         width: int = 480,
         height: int = 300,
         closable: bool = True,
+        resizable: bool = False,
     ) -> None:
         super().__init__(master)
         self.theme = theme
         self.title(title)
         self.configure(fg_color=theme.background)
-        self.resizable(False, False)
+        if not resizable:
+            self.resizable(False, False)
         self.transient(master)
 
         master.update_idletasks()
@@ -330,6 +332,13 @@ class BaseModal(ctk.CTkToplevel):
 
     def _focus_modal(self) -> None:
         try:
+            if not self.winfo_exists():
+                return
+            if getattr(self, "_windows_set_titlebar_color_called", False):
+                self.after(20, self._focus_modal)
+                return
+            if self.state() == "withdrawn":
+                self.deiconify()
             self.lift()
             self.grab_set()
             self.focus_force()
@@ -816,8 +825,9 @@ class ExistingItemsModal(BaseModal):
     ) -> None:
         has_work = new_files > 0 or delete_source
         height = 440 if delete_source else 390
-        super().__init__(master, theme, "Elementos ya existentes", width=580, height=height)
-        self.resizable(True, True)
+        super().__init__(
+            master, theme, "Elementos ya existentes", width=580, height=height, resizable=True
+        )
         self.minsize(520, 360)
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)

@@ -1256,7 +1256,7 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
                         aad = f"{id_arch}:{idx}".encode("utf-8")
                         c = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce)
                         c.update(aad)
-                        c.verify(tag)
+                        c.decrypt_and_verify(ct, tag)
                     except Exception:
                         motivo = f"la verificación GCM falló en parte {idx}"
                         error_verif = True
@@ -1536,7 +1536,7 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
                         aad = f"{id_arch}:{idx}".encode("utf-8")
                         c = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce)
                         c.update(aad)
-                        c.verify(tag)
+                        c.decrypt_and_verify(ct, tag)
                     except Exception:
                         motivo = f"la verificación GCM falló en parte {idx}"
                         error_verif = True

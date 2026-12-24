@@ -260,8 +260,9 @@ class _LocalImportModal(BaseModal):
                     is_error=True,
                 )
                 return
+            delete_src = bool(delete_var.get())
             self.destroy()
-            on_submit(str(p), bool(delete_var.get()))
+            on_submit(str(p), delete_src)
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -452,8 +453,9 @@ class _LocalMultiImportModal(BaseModal):
                     return
                 seen_names.add(p.name)
                 valid.append(str(p))
+            delete_src = bool(delete_var.get())
             self.destroy()
-            on_submit(valid, bool(delete_var.get()))
+            on_submit(valid, delete_src)
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -1654,7 +1656,11 @@ class LocalTab(ctk.CTkFrame):
             }
             if sources:
                 payload["sources"] = sources
-            ok, data, msg = backend.local_dispatch("check_import", payload)
+            try:
+                ok, data, msg = backend.local_dispatch("check_import", payload)
+            except Exception as exc:
+                backend.log_error("local_check_import_error", exc=exc)
+                ok, data, msg = False, {}, str(exc)
 
             def _ui() -> None:
                 self.app.set_status("")

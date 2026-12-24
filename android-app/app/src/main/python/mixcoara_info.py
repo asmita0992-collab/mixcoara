@@ -101,6 +101,7 @@ CAMBIOS = [
         "la app pregunta si también se deben eliminar los originales de los elementos omitidos o conservarlos.",
         "Windows: corregido el diseño del cuadro de diálogo «Elementos ya existentes» (y resumen de operaciones) para reservar primero la barra inferior de botones, "
         "evitando que el listado oculte las opciones de continuar, destruir existentes o cancelar.",
+        "Windows: corregido bloqueo total de la interfaz al abrir «Elementos ya existentes» en subidas/importaciones (local y WebDAV) causado por doble llamada a resizable() en CustomTkinter (ventana oculta con grab_set activo), y corregida la verificación GCM post-subida de archivo individual.",
         "Envío de bóveda local a la nube sin volver a cifrar los archivos (Windows y Android), con selector para elegir entre dos modos: "
         "(1) subir la bóveda local tal cual a WebDAV como respaldo directo incremental (omitiendo blobs .gcm ya subidos y conservando su propia contraseña), "
         "o (2) integrar los archivos ya cifrados dentro de la bóveda WebDAV abierta (local.gcm + local.key.gcm) para explorarlos y descargarlos directamente desde WebDAV.",

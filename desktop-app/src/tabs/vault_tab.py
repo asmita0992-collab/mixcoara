@@ -156,8 +156,10 @@ class _UploadModal(BaseModal):
                     is_error=True,
                 )
                 return
+            verify = bool(verify_var.get())
+            delete_src = bool(delete_var.get())
             self.destroy()
-            on_submit(str(p), bool(verify_var.get()), bool(delete_var.get()))
+            on_submit(str(p), verify, delete_src)
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -365,8 +367,10 @@ class _MultiUploadModal(BaseModal):
                     return
                 seen_names.add(p.name)
                 valid.append(str(p))
+            verify = bool(verify_var.get())
+            delete_src = bool(delete_var.get())
             self.destroy()
-            on_submit(valid, bool(verify_var.get()), bool(delete_var.get()))
+            on_submit(valid, verify, delete_src)
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -1654,7 +1658,11 @@ class VaultTab(ctk.CTkFrame):
         self.app.set_status("Revisando elementos existentes en WebDAV…")
 
         def _worker() -> None:
-            res = backend.check_upload_existing(sid, paths_to_check, target_dir)
+            try:
+                res = backend.check_upload_existing(sid, paths_to_check, target_dir)
+            except Exception as exc:
+                backend.log_error("webdav_check_upload_error", exc=exc)
+                res = backend.BridgeResponse(False, "check_error", str(exc), None)
 
             def _ui() -> None:
                 self.app.set_status("")
