@@ -85,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 ## Cambios recientes (v3.1.1 · 24-12-2026)
 
 - Pre-revisión y omisión de elementos ya existentes sin detener la operación en Windows y Android (bóvedas locales y WebDAV), fusionando carpetas existentes.
-- Confirmación explícita para destruir o conservar originales de los elementos omitidos cuando la opción de destruir originales está activada.
+- Confirmación explícita para destruir o conservar originales de los elementos omitidos cuando la opción de destruir originales está activada (con diálogo redimensionable en Windows que garantiza la visibilidad de los botones de acción).
 - Envío de bóveda local a la nube sin volver a cifrar los archivos (Windows y Android), con opción de subirla tal cual a WebDAV (respaldo directo incremental) o integrarla en la bóveda WebDAV abierta (`local.gcm` + `local.key.gcm`).
 - Soporte completo en listado, descarga, restauración y reportes WebDAV para archivos `local.gcm`, además de mostrar el resumen de elementos omitidos.
 - Salidas por defecto en la carpeta real de Descargas del usuario (incluyendo redirecciones a OneDrive): `Descargas\Mixcoara\{Descifrados, reportes, .temporales}`.

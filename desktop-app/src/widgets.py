@@ -750,6 +750,19 @@ class SummaryModal(BaseModal):
         if destination:
             lines.append(f"Ubicación: {destination}")
 
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(side="bottom", fill="x", pady=(10, 0))
+        if open_folder:
+            make_secondary_button(
+                row,
+                theme,
+                text="Abrir carpeta",
+                command=lambda: open_in_explorer(open_folder),
+            ).pack(side="left")
+        make_primary_button(row, theme, text="Entendido", width=120, command=self.destroy).pack(
+            side="right"
+        )
+
         ctk.CTkLabel(
             box,
             text="\n".join(lines),
@@ -788,19 +801,6 @@ class SummaryModal(BaseModal):
                 wraplength=470,
             ).pack(fill="x", pady=(4, 8))
 
-        row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(side="bottom", fill="x", pady=(10, 0))
-        if open_folder:
-            make_secondary_button(
-                row,
-                theme,
-                text="Abrir carpeta",
-                command=lambda: open_in_explorer(open_folder),
-            ).pack(side="left")
-        make_primary_button(row, theme, text="Entendido", width=120, command=self.destroy).pack(
-            side="right"
-        )
-
 
 class ExistingItemsModal(BaseModal):
     """Informa qué elementos ya existen y confirma si omitirlos (y si destruir sus originales)."""
@@ -815,8 +815,10 @@ class ExistingItemsModal(BaseModal):
         on_proceed: Callable[[bool], None],
     ) -> None:
         has_work = new_files > 0 or delete_source
-        height = 370 if delete_source else 330
-        super().__init__(master, theme, "Elementos ya existentes", width=540, height=height)
+        height = 440 if delete_source else 390
+        super().__init__(master, theme, "Elementos ya existentes", width=580, height=height)
+        self.resizable(True, True)
+        self.minsize(520, 360)
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)
 
@@ -848,13 +850,53 @@ class ExistingItemsModal(BaseModal):
             font=font_body(12),
             anchor="w",
             justify="left",
-            wraplength=490,
+            wraplength=530,
         ).pack(fill="x", pady=(6, 10))
 
+        # Empaquetar primero la barra inferior para que los botones nunca queden
+        # recortados fuera de vista aunque la lista o el texto crezcan.
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(side="bottom", fill="x", pady=(12, 0))
+
+        if not has_work:
+            make_primary_button(row, theme, text="Entendido", width=120, command=self.destroy).pack(
+                side="right"
+            )
+        else:
+            make_secondary_button(row, theme, text="Cancelar", width=96, command=self.destroy).pack(
+                side="right", padx=(8, 0)
+            )
+
+            if delete_source:
+                def _keep_skipped() -> None:
+                    self.destroy()
+                    on_proceed(False)
+
+                def _destroy_skipped() -> None:
+                    self.destroy()
+                    on_proceed(True)
+
+                make_danger_button(
+                    row, theme, text="Destruir existentes", width=160, command=_destroy_skipped
+                ).pack(side="right", padx=(8, 0))
+                if new_files > 0:
+                    make_primary_button(
+                        row, theme, text="Omitir sin destruirlos", width=170, command=_keep_skipped
+                    ).pack(side="right")
+            else:
+                def _continue() -> None:
+                    self.destroy()
+                    on_proceed(False)
+
+                make_primary_button(
+                    row, theme, text="Continuar (omitir)", width=160, command=_continue
+                ).pack(side="right")
+
         list_card = make_card(box, theme, alt=True)
-        list_card.pack(fill="both", expand=True, pady=(0, 12))
+        list_card.pack(fill="both", expand=True)
         tb = ctk.CTkTextbox(
             list_card,
+            height=120,
             fg_color="transparent",
             text_color=theme.on_surface_variant,
             font=font_small(11),
@@ -866,44 +908,6 @@ class ExistingItemsModal(BaseModal):
             lines.append(f"… y {len(existing_names) - 50} más")
         tb.insert("1.0", "\n".join(lines))
         tb.configure(state="disabled")
-
-        row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(side="bottom", fill="x")
-
-        if not has_work:
-            make_primary_button(row, theme, text="Entendido", width=120, command=self.destroy).pack(
-                side="right"
-            )
-            return
-
-        make_secondary_button(row, theme, text="Cancelar", width=96, command=self.destroy).pack(
-            side="right", padx=(8, 0)
-        )
-
-        if delete_source:
-            def _keep_skipped() -> None:
-                self.destroy()
-                on_proceed(False)
-
-            def _destroy_skipped() -> None:
-                self.destroy()
-                on_proceed(True)
-
-            make_danger_button(
-                row, theme, text="Destruir existentes", width=155, command=_destroy_skipped
-            ).pack(side="right", padx=(8, 0))
-            if new_files > 0:
-                make_primary_button(
-                    row, theme, text="Omitir sin destruirlos", width=165, command=_keep_skipped
-                ).pack(side="right")
-        else:
-            def _continue() -> None:
-                self.destroy()
-                on_proceed(False)
-
-            make_primary_button(
-                row, theme, text="Continuar (omitir)", width=155, command=_continue
-            ).pack(side="right")
 
 
 class TextPromptModal(BaseModal):
