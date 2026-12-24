@@ -21,10 +21,12 @@ No está planteada para tiendas ni repositorios públicos. En Android, el acceso
    - Acceso directo a *Trabajar en local · sin conexión* o *Conectar a la nube · WebDAV* sin requerir inicio de sesión obligatorio en la nube.
 
 2. **Pestaña Bóveda (Explorador en la nube WebDAV)**:
-   - Navegación multinivel con barra de migas de pan (*breadcrumbs*) interactiva y contenido oculto por defecto por privacidad.
-   - Subida de un archivo suelto, **varios archivos a la vez** (en Windows) o carpetas completas (tanto a la raíz como a subdirectorios).
+   - Navegación multinivel con barra de migas de pan (*breadcrumbs*) interactiva, barra de búsqueda y contenido oculto por defecto por privacidad.
+   - Administrador de archivos integrado: crear carpetas nuevas, renombrar, mover elementos entre carpetas sin volver a subir su contenido y borrar selección.
+   - Subida de un archivo suelto, **varios archivos a la vez** (en Windows) o carpetas completas (tanto a la raíz como a subdirectorios), con opción para destruir/eliminar los originales tras completarse sin errores.
+   - Preservación automática de la fecha más antigua en archivos de audio y vídeo (`mixcoara_fechas.py` + `meta.gcm`) y metadatos visibles unificados (tamaño en KB/MB/GB y fecha/hora).
    - Validación opcional post-subida (descarga y verificación de etiqueta GCM).
-   - Modo de selección múltiple con descarga y borrado de elementos seleccionados.
+   - Modo de selección múltiple con descarga, movimiento, renombrado y borrado de elementos seleccionados.
    - Restauración y descarga de la bóveda completa.
    - Progreso y telemetría en vivo: velocidad de transferencia, porcentaje, tiempo transcurrido, ETA y cancelación cooperativa.
    - En Android: servicio en primer plano (`MixcoaraForegroundService`) con notificación persistente y Pantalla en Pantalla (PiP).
@@ -32,20 +34,21 @@ No está planteada para tiendas ni repositorios públicos. En Android, el acceso
 
 3. **Pestaña Local (Bóvedas locales independientes y `.mixcoara`)**:
    - Creación, apertura y recuperación de bóvedas locales independientes (`MIXCOARA-DIRECTORY-1`) con contraseña propia, sin conexión ni WebDAV.
-   - Importación cifrada de un archivo, **varios archivos a la vez** (en Windows) o carpetas completas sin eliminar los originales, y exportación de copias descifradas.
+   - Administrador de archivos integrado: crear carpetas, renombrar, mover entre carpetas, borrar elementos y barra de búsqueda global dentro de la bóveda.
+   - Importación cifrada de un archivo, **varios archivos a la vez** (en Windows) o carpetas completas con opción para eliminar los originales al finalizar correctamente, preservación de fechas de audio/vídeo y exportación de copias descifradas.
    - Compatibilidad con cifrado/descifrado de archivos sueltos `.mixcoara` (`MIXCOARA-LOCAL-1`).
 
 4. **Pestaña Configuración y Seguridad**:
    - Cambio de frase segura sin recifrar archivos (reenvuelve la misma llave maestra).
    - Regeneración de clave de recuperación Base32 y actualización verificada del encabezado.
-   - Reporte exportable `.txt` de la bóveda (árbol de carpetas y tabla UUID → ruta lógica) y reportes automáticos por operación (importaciones/exportaciones locales y WebDAV) en `Descargas/Mixcoara/reportes/operaciones/`.
+   - Reporte exportable `.txt` tanto de la bóveda en la nube como de la bóveda local (árbol de carpetas y tabla UUID/ID → ruta lógica) y reportes automáticos por operación en `Descargas/Mixcoara/reportes/operaciones/`.
    - En Android: desbloqueo biométrico nativo con `BiometricPrompt` y Android KeyStore.
-   - En Windows: desbloqueo rápido opcional con **Windows Hello** (PIN/biometría) o **PIN de la app** (6-12 dígitos, 5 fallos lo borran), protegido con AES-GCM + DPAPI, manteniendo siempre la contraseña maestra como raíz.
+   - En Windows: desbloqueo rápido opcional con **Windows Hello** (ofrecido al desbloquear y configurable sin volver a pedir la contraseña maestra) o **PIN de la app** (6-12 dígitos, 5 fallos lo borran), protegido con AES-GCM + DPAPI, manteniendo siempre la contraseña maestra como raíz.
    - Selector de los **8 temas visuales oficiales** de Mixcoara (*Mixcoara*, *Mixco noche*, *Mixco día*, *Mixco oscuridad*, *Mixco esmeralda*, *Mixco ámbar*, *Mixco violeta* y *Mixco grafito*).
    - Limpieza manual de temporales.
 
 5. **Pestaña Bitácora y Acerca de**:
-   - Visor técnico en tiempo real de `mixcoara.log` con copia al portapapeles, exportación a `.txt` y limpieza rotativa.
+   - Visor técnico en tiempo real de `mixcoara.log` (registro completo de bóvedas locales, WebDAV, Windows Hello y errores con traceback) con copia al portapapeles, exportación a `.txt` y limpieza rotativa.
    - Información de la aplicación e historial de versiones dinámico (`registro_cambios.txt`).
 
 ---
@@ -70,12 +73,11 @@ pip install -r requisitos.txt
 python desktop-app\run.py
 ```
 
-### Generar el ejecutable `Mixcoara.exe` y el instalador `Mixcoara-Setup-X.Y.Z.exe`
+### Generar el instalador `Mixcoara-Setup-X.Y.Z.exe`
 ```powershell
 powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 ```
-- Ejecutable portable: `desktop-app\dist\Mixcoara\Mixcoara.exe`
-- Instalador (requiere Inno Setup 6 / `ISCC.exe`): `desktop-app\dist\installer\Mixcoara-Setup-3.1.0.exe` (usar `-SkipInstaller` para omitirlo; `-CertPath` / `-CertPass` para firma opcional con `signtool`).
+- Instalador (requiere Inno Setup 6 / `ISCC.exe`): `desktop-app\dist\installer\Mixcoara-Setup-3.1.0.exe` (al generarse el instalador se limpian automáticamente `desktop-app\build\Mixcoara` y `desktop-app\dist\Mixcoara`; usa `-SkipInstaller` o `-KeepUnpacked` si deseas conservar el ejecutable desempaquetado, y `-CertPath` / `-CertPass` para firma opcional con `signtool`).
 - Salidas por defecto en la carpeta real de Descargas del usuario (incluyendo redirecciones a OneDrive): `Descargas\Mixcoara\{Descifrados, reportes, .temporales}`.
 
 ![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/asmita0992-collab/mixcoara?utm_source=oss&utm_medium=github&utm_campaign=asmita0992-collab%2Fmixcoara&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)

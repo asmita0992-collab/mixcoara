@@ -22,6 +22,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.UploadFile
@@ -47,10 +50,19 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.io.File
 
-data class DirectoryItem(val id: String, val parent: String, val name: String, val directory: Boolean, val size: Long)
+data class DirectoryItem(
+    val id: String,
+    val parent: String,
+    val name: String,
+    val directory: Boolean,
+    val size: Long,
+    val mtime: Double = 0.0,
+    val relPath: String = "",
+)
 data class LocalDirectoryState(
     val session: String = "", val path: String = "", val parent: String = "",
     val crumbs: List<Pair<String, String>> = emptyList(), val entries: List<DirectoryItem> = emptyList(),
+    val searchQuery: String = "", val searchResults: List<DirectoryItem> = emptyList(),
     val busy: Boolean = false, val message: String = "", val error: String = "", val recovery: String = "",
     val phase: String = "", val current: String = "", val done: Long = 0, val total: Long = 0,
     val biometric: Boolean = false,
@@ -148,18 +160,144 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
         val array = data.getJSONArray("entries")
         val entries = (0 until array.length()).map { i ->
             val n = array.getJSONObject(i)
-            DirectoryItem(n.getString("id"), n.getString("parent"), n.getString("name"), n.getBoolean("dir"), n.getLong("size"))
+            DirectoryItem(
+                n.getString("id"),
+                n.getString("parent"),
+                n.getString("name"),
+                n.getBoolean("dir"),
+                n.getLong("size"),
+                n.optDouble("mtime", 0.0),
+                n.optString("rel_path", ""),
+            )
         }
         mutable.update { it.copy(entries = entries) }
+    }
+    fun search(query: String) {
+        val current = mutable.value
+        if (current.session.isBlank()) return
+        val trimmed = query.trim()
+        mutable.update { it.copy(searchQuery = query) }
+        if (trimmed.isEmpty()) {
+            mutable.update { it.copy(searchResults = emptyList()) }
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                val data = withContext(Dispatchers.IO) {
+                    call("search", JSONObject().put("sid", current.session).put("query", trimmed))
+                }
+                val array = data.getJSONArray("entries")
+                (0 until array.length()).map { i ->
+                    val n = array.getJSONObject(i)
+                    DirectoryItem(
+                        n.getString("id"),
+                        n.getString("parent"),
+                        n.getString("name"),
+                        n.getBoolean("dir"),
+                        n.getLong("size"),
+                        n.optDouble("mtime", 0.0),
+                        n.optString("rel_path", ""),
+                    )
+                }
+            }.onSuccess { results ->
+                if (mutable.value.searchQuery.trim() == trimmed) {
+                    mutable.update { it.copy(searchResults = results) }
+                }
+            }
+        }
+    }
+    fun exportReport(onDone: (String) -> Unit) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        mutable.update { it.copy(busy = true, error = "", phase = "Generando reporte local") }
+        viewModelScope.launch {
+            try {
+                val data = withContext(Dispatchers.IO) { call("report", JSONObject().put("sid", current.session)) }
+                val path = data.optString("export_path", "")
+                mutable.update { it.copy(busy = false, phase = "") }
+                onDone(path)
+            } catch (e: Exception) {
+                mutable.update { it.copy(busy = false, phase = "", error = e.message ?: "No se pudo exportar el reporte local.") }
+            }
+        }
+    }
+    fun createFolder(name: String) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    call("mkdir", JSONObject().put("sid", current.session).put("parent", current.parent).put("name", trimmed))
+                }
+                readEntries()
+            }.onFailure { reportError(it.message ?: "No se pudo crear la carpeta.") }
+        }
+    }
+    fun renameItem(item: DirectoryItem, newName: String) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    call("rename", JSONObject().put("sid", current.session).put("entry", item.id).put("new_name", trimmed))
+                }
+                readEntries()
+                if (mutable.value.searchQuery.isNotBlank()) search(mutable.value.searchQuery)
+            }.onFailure { reportError(it.message ?: "No se pudo renombrar.") }
+        }
+    }
+    fun loadDirsForMove(onLoaded: (List<Pair<String, String>>) -> Unit) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                val data = withContext(Dispatchers.IO) { call("list_dirs", JSONObject().put("sid", current.session)) }
+                val arr = data.getJSONArray("dirs")
+                (0 until arr.length()).map { i ->
+                    val d = arr.getJSONObject(i)
+                    d.getString("id") to d.getString("path")
+                }
+            }.onSuccess(onLoaded).onFailure { reportError(it.message ?: "No se pudieron listar las carpetas.") }
+        }
+    }
+    fun moveItem(item: DirectoryItem, targetParent: String) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    call("move", JSONObject().put("sid", current.session).put("entry", item.id).put("target_parent", targetParent))
+                }
+                readEntries()
+                if (mutable.value.searchQuery.isNotBlank()) search(mutable.value.searchQuery)
+            }.onFailure { reportError(it.message ?: "No se pudo mover el elemento.") }
+        }
+    }
+    fun deleteItem(item: DirectoryItem) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    call("delete", JSONObject().put("sid", current.session).put("entry", item.id))
+                }
+                readEntries()
+                if (mutable.value.searchQuery.isNotBlank()) search(mutable.value.searchQuery)
+            }.onFailure { reportError(it.message ?: "No se pudo borrar el elemento.") }
+        }
     }
     fun reload() {
         if (mutable.value.busy || mutable.value.session.isBlank()) return
         viewModelScope.launch { runCatching { readEntries() }.onFailure { reportError(it.message ?: "No se pudo leer el directorio.") } }
     }
-    fun importPath(path: String) { transfer("import", path, "", "") }
-    fun importFile(path: String) { transfer("import", path, "", "") }
-    fun export(item: DirectoryItem, directory: String) { transfer("export", "", item.id, directory) }
-    private fun transfer(kind: String, source: String, entry: String, output: String) {
+    fun importPath(path: String, deleteSource: Boolean = false) { transfer("import", path, "", "", deleteSource) }
+    fun importFile(path: String, deleteSource: Boolean = false) { transfer("import", path, "", "", deleteSource) }
+    fun export(item: DirectoryItem, directory: String) { transfer("export", "", item.id, directory, false) }
+    private fun transfer(kind: String, source: String, entry: String, output: String, deleteSource: Boolean = false) {
         val current = mutable.value
         if (current.busy || current.session.isBlank()) return
         mutable.update { it.copy(busy = true, error = "", message = "", phase = "Preparando", done = 0, total = 0) }
@@ -168,7 +306,8 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
             try {
                 MixcoaraForegroundService.update(getApplication(), "Bóveda local", "Preparando operación", -1)
                 val start = withContext(Dispatchers.IO) { call("start", JSONObject().put("sid", current.session).put("kind", kind)
-                    .put("source", source.trim()).put("parent", current.parent).put("entry", entry).put("output", output.trim())) }
+                    .put("source", source.trim()).put("parent", current.parent).put("entry", entry).put("output", output.trim())
+                    .put("delete_source", deleteSource)) }
                 operation = start.getString("operation")
                 var finished = false
                 while (!finished) {
@@ -283,6 +422,8 @@ fun LocalDirectoryScreen(
     var manualPath by remember { mutableStateOf("") }
     var importPath by remember { mutableStateOf("") }
     var importKind by remember { mutableStateOf<String?>(null) }
+    var importDeleteSource by remember { mutableStateOf(false) }
+    var pendingImportDelete by remember { mutableStateOf(false) }
     var contentVisible by rememberSaveable { mutableStateOf(false) }
     var showManualLocation by rememberSaveable { mutableStateOf(false) }
     var showBiometricOffer by remember { mutableStateOf(false) }
@@ -305,6 +446,13 @@ fun LocalDirectoryScreen(
     var exportItem by remember { mutableStateOf<DirectoryItem?>(null) }
     var exporting by remember { mutableStateOf<DirectoryItem?>(null) }
     var exportPath by remember { mutableStateOf(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).resolve("Mixcoara/Descifrados").absolutePath) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    var renamingItem by remember { mutableStateOf<DirectoryItem?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var movingItem by remember { mutableStateOf<DirectoryItem?>(null) }
+    var moveDirs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var deletingItem by remember { mutableStateOf<DirectoryItem?>(null) }
     var legacy by remember { mutableStateOf(false) }
     fun pathResult(uri: Uri?, action: (String) -> Unit) {
         if (uri != null) runCatching { localTreePath(uri) }.onSuccess(action).onFailure { model.reportError(it.message ?: "No se pudo acceder a la carpeta.") }
@@ -313,11 +461,11 @@ fun LocalDirectoryScreen(
         pathResult(uri) { selectedPath = it; password = ""; repeatPassword = ""; recovery = ""; showDialog = true }
     }
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        pathResult(uri) { model.importPath(it) }
+        pathResult(uri) { model.importPath(it, pendingImportDelete) }
     }
     val importFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) runCatching { localFilePath(uri) }
-            .onSuccess { model.importFile(it) }
+            .onSuccess { model.importFile(it, pendingImportDelete) }
             .onFailure { model.reportError(it.message ?: "No se pudo acceder al archivo.") }
     }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -350,13 +498,15 @@ fun LocalDirectoryScreen(
     }
     importKind?.let { kind ->
         AlertDialog(
-            onDismissRequest = { importKind = null; importPath = "" },
+            onDismissRequest = { importKind = null; importPath = ""; importDeleteSource = false },
             title = { Text(if (kind == "file") "Añadir archivo a la bóveda local" else "Añadir carpeta a la bóveda local") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("El original no se elimina. El contenido se cifrará dentro de la carpeta actual de la bóveda.")
+                    Text("El contenido se cifrará dentro de la carpeta actual de la bóveda.")
                     OutlinedButton(onClick = {
+                        pendingImportDelete = importDeleteSource
                         importKind = null
+                        importDeleteSource = false
                         if (kind == "file") importFilePicker.launch(arrayOf("*/*")) else importPicker.launch(null)
                     }, modifier = Modifier.fillMaxWidth()) {
                         Text(if (kind == "file") "Seleccionar archivo" else "Seleccionar carpeta")
@@ -366,20 +516,26 @@ fun LocalDirectoryScreen(
                         label = { Text("O escribe una ruta local") },
                         singleLine = true, modifier = Modifier.fillMaxWidth(),
                     )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = importDeleteSource, onCheckedChange = { importDeleteSource = it })
+                        Text("Destruir (eliminar) el original tras cifrar correctamente", style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             },
             confirmButton = {
                 Button(enabled = importPath.isNotBlank(), onClick = {
                     val path = importPath.trim()
+                    val deleteOrig = importDeleteSource
                     importKind = null
                     importPath = ""
+                    importDeleteSource = false
                     val source = File(path)
                     if ((kind == "file" && source.isFile) || (kind == "folder" && source.isDirectory)) {
-                        model.importPath(source.path)
+                        model.importPath(source.path, deleteOrig)
                     } else model.reportError("Selecciona una ruta de ${if (kind == "file") "archivo" else "carpeta"} existente.")
                 }) { Text("Importar ruta") }
             },
-            dismissButton = { TextButton(onClick = { importKind = null; importPath = "" }) { Text("Cancelar") } },
+            dismissButton = { TextButton(onClick = { importKind = null; importPath = ""; importDeleteSource = false }) { Text("Cancelar") } },
         )
     }
     if (state.recovery.isNotBlank()) {
@@ -432,6 +588,90 @@ fun LocalDirectoryScreen(
                 exporting = null
             }) { Text("Exportar a esta ruta") } }, dismissButton = { TextButton(onClick = { exporting = null }) { Text("Cancelar") } })
     }
+    if (showNewFolderDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialog = false; newFolderName = "" },
+            title = { Text("Nueva carpeta") },
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    label = { Text("Nombre de la carpeta") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(enabled = newFolderName.isNotBlank(), onClick = {
+                    val n = newFolderName.trim()
+                    showNewFolderDialog = false
+                    newFolderName = ""
+                    model.createFolder(n)
+                }) { Text("Crear") }
+            },
+            dismissButton = { TextButton(onClick = { showNewFolderDialog = false; newFolderName = "" }) { Text("Cancelar") } },
+        )
+    }
+    renamingItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { renamingItem = null; renameText = "" },
+            title = { Text("Renombrar") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("Nuevo nombre") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(enabled = renameText.isNotBlank(), onClick = {
+                    val n = renameText.trim()
+                    renamingItem = null
+                    renameText = ""
+                    model.renameItem(item, n)
+                }) { Text("Renombrar") }
+            },
+            dismissButton = { TextButton(onClick = { renamingItem = null; renameText = "" }) { Text("Cancelar") } },
+        )
+    }
+    movingItem?.let { item ->
+        val filteredDirs = moveDirs.filter { !(item.directory && it.first == item.id) }
+        AlertDialog(
+            onDismissRequest = { movingItem = null },
+            title = { Text("Mover «${item.name}»") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(filteredDirs, key = { it.first }) { (dirId, dirPath) ->
+                        OutlinedButton(
+                            onClick = {
+                                movingItem = null
+                                model.moveItem(item, dirId)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(dirPath, modifier = Modifier.fillMaxWidth()) }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { movingItem = null }) { Text("Cancelar") } },
+        )
+    }
+    deletingItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deletingItem = null },
+            title = { Text("Borrar de la bóveda local") },
+            text = { Text("Se eliminará «${item.name}» de la bóveda local (y su contenido si es carpeta). Esta acción no se puede deshacer.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deletingItem = null
+                    model.deleteItem(item)
+                }) { Text("Borrar", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deletingItem = null }) { Text("Cancelar") } },
+        )
+    }
     if (state.error.isNotBlank() || state.message.isNotBlank()) {
         AlertDialog(onDismissRequest = model::dismissMessage, title = { Text(if (state.error.isNotBlank()) "No se completó la operación" else "Mixcoara Local") },
             text = { Text(state.error.ifBlank { state.message }) }, confirmButton = { TextButton(onClick = model::dismissMessage) { Text("Entendido") } })
@@ -442,7 +682,7 @@ fun LocalDirectoryScreen(
             if (state.total > 0) {
                 val fraction = (state.done.toDouble() / state.total).toFloat().coerceIn(0f, 1f)
                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                Text("${(fraction * 100).toInt()}% · ${state.done} de ${state.total} bytes")
+                Text("${(fraction * 100).toInt()}% · ${formatBytes(state.done)} de ${formatBytes(state.total)}")
             } else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Text("Los archivos originales no se borran.")
         } }, confirmButton = { TextButton(onClick = model::cancel) { Text("Cancelar operación de archivos") } })
@@ -514,25 +754,71 @@ fun LocalDirectoryScreen(
                     Button(onClick = { importKind = "file" }, enabled = !state.busy, modifier = Modifier.weight(1f)) {
                         Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Añadir archivo")
+                        Text("Archivo")
                     }
                     OutlinedButton(onClick = { importKind = "folder" }, enabled = !state.busy, modifier = Modifier.weight(1f)) {
                         Icon(Icons.Rounded.DriveFolderUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Añadir carpeta")
+                        Text("Carpeta")
                     }
                 }
-                if (contentVisible && state.entries.isEmpty()) Text("Esta carpeta de la bóveda está vacía.")
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = { newFolderName = ""; showNewFolderDialog = true },
+                    enabled = !state.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Nueva carpeta")
+                }
+                if (contentVisible) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = state.searchQuery,
+                        onValueChange = { model.search(it) },
+                        placeholder = { Text("Buscar archivos o carpetas…") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (state.searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { model.search("") }) {
+                                    Icon(Icons.Rounded.Clear, contentDescription = "Limpiar búsqueda")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                val isSearching = state.searchQuery.trim().isNotEmpty()
+                val shownEntries = if (isSearching) state.searchResults else state.entries
+                if (contentVisible && shownEntries.isEmpty()) {
+                    Text(if (isSearching) "Sin coincidencias para tu búsqueda." else "Esta carpeta de la bóveda está vacía.")
+                }
             }
             if (contentVisible) {
-                items(state.entries, key = { it.id }) { item ->
+                val isSearching = state.searchQuery.trim().isNotEmpty()
+                val shownEntries = if (isSearching) state.searchResults else state.entries
+                items(shownEntries, key = { it.id }) { item ->
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(14.dp)) {
                             Text(item.name, fontWeight = FontWeight.Bold)
-                            Text(if (item.directory) "Carpeta" else "${item.size} bytes", style = MaterialTheme.typography.bodySmall)
-                            Row {
-                                if (item.directory) TextButton(onClick = { model.navigate(item); contentVisible = false }, enabled = !state.busy) { Text("Abrir") }
-                                TextButton(onClick = { exporting = item }, enabled = !state.busy) { Text("Exportar copia") }
+                            val meta = formatFileMeta(item.size, item.mtime, item.directory)
+                            val sub = if (isSearching && item.relPath.isNotBlank()) "$meta · ${item.relPath}" else meta
+                            Text(sub, style = MaterialTheme.typography.bodySmall)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (item.directory) TextButton(onClick = { model.search(""); model.navigate(item); contentVisible = false }, enabled = !state.busy) { Text("Abrir") }
+                                TextButton(onClick = { exporting = item }, enabled = !state.busy) { Text("Exportar") }
+                                TextButton(onClick = {
+                                    model.loadDirsForMove { dirs ->
+                                        moveDirs = dirs
+                                        movingItem = item
+                                    }
+                                }, enabled = !state.busy) { Text("Mover") }
+                                TextButton(onClick = { renameText = item.name; renamingItem = item }, enabled = !state.busy) { Text("Renombrar") }
+                                TextButton(onClick = { deletingItem = item }, enabled = !state.busy) {
+                                    Text("Borrar", color = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
                     }

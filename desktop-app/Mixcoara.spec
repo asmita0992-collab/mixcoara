@@ -27,6 +27,7 @@ hiddenimports = [
     "mixcoara_bridge",
     "mixcoara_claves",
     "mixcoara_config",
+    "mixcoara_fechas",
     "mixcoara_info",
     "mixcoara_local_vault",
     "mixcoara_menu",

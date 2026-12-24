@@ -22,6 +22,7 @@ import mixcoara_bridge as bridge  # noqa: E402
 import mixcoara_info as info  # noqa: E402
 import mixcoara_local_vault as local_vault  # noqa: E402
 import mixcoara_nube as nube  # noqa: E402
+import mixcoara_registro as registro  # noqa: E402
 
 APP_VERSION: str = getattr(info, "VERSION", "3.0.0")
 _CHANGELOG_HEADER_RE = re.compile(r"^\[\s*([^|\]]+?)\s*\|\s*([^\]]*?)\s*\]$")
@@ -105,29 +106,57 @@ def list_directory(session_id: str, directory_id: str = "") -> BridgeResponse:
     return _parse_bridge(bridge.listar(session_id, directory_id))
 
 
+def log_info(event: str, **datos: Any) -> None:
+    registro.info(event, **datos)
+
+
+def log_error(event: str, exc: Optional[BaseException] = None, **datos: Any) -> None:
+    registro.error(event, exc=exc, **datos)
+
+
 def upload_file(
-    session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str
+    session_id: str,
+    local_path: str,
+    verify: bool,
+    target_dir_id: str,
+    op_id: str,
+    delete_source: bool = False,
 ) -> BridgeResponse:
     return _parse_bridge(
-        bridge.subir_archivo(session_id, local_path, verify, target_dir_id, op_id)
+        bridge.subir_archivo(session_id, local_path, verify, target_dir_id, op_id, delete_source)
     )
 
 
 def upload_files(
-    session_id: str, local_paths: List[str], verify: bool, target_dir_id: str, op_id: str
+    session_id: str,
+    local_paths: List[str],
+    verify: bool,
+    target_dir_id: str,
+    op_id: str,
+    delete_source: bool = False,
 ) -> BridgeResponse:
     return _parse_bridge(
         bridge.subir_archivos(
-            session_id, json.dumps(local_paths, ensure_ascii=False), verify, target_dir_id, op_id
+            session_id,
+            json.dumps(local_paths, ensure_ascii=False),
+            verify,
+            target_dir_id,
+            op_id,
+            delete_source,
         )
     )
 
 
 def upload_folder(
-    session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str
+    session_id: str,
+    local_path: str,
+    verify: bool,
+    target_dir_id: str,
+    op_id: str,
+    delete_source: bool = False,
 ) -> BridgeResponse:
     return _parse_bridge(
-        bridge.subir_carpeta(session_id, local_path, verify, target_dir_id, op_id)
+        bridge.subir_carpeta(session_id, local_path, verify, target_dir_id, op_id, delete_source)
     )
 
 
@@ -149,6 +178,28 @@ def delete_selection(session_id: str, entries: List[Dict[str, Any]]) -> BridgeRe
     return _parse_bridge(
         bridge.borrar_seleccion(session_id, json.dumps(entries, ensure_ascii=False))
     )
+
+
+def create_folder(session_id: str, parent_dir_id: str, name: str) -> BridgeResponse:
+    return _parse_bridge(bridge.crear_carpeta(session_id, parent_dir_id, name))
+
+
+def rename_entry(session_id: str, entry: Dict[str, Any], new_name: str) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.renombrar_entrada(session_id, json.dumps(entry, ensure_ascii=False), new_name)
+    )
+
+
+def move_entries(
+    session_id: str, entries: List[Dict[str, Any]], target_dir_id: str
+) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.mover_entradas(session_id, json.dumps(entries, ensure_ascii=False), target_dir_id)
+    )
+
+
+def list_folders(session_id: str) -> BridgeResponse:
+    return _parse_bridge(bridge.listar_carpetas(session_id))
 
 
 def encrypt_local_legacy(

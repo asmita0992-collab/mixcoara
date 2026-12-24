@@ -309,6 +309,43 @@ class SettingsTab(ctk.CTkFrame):
                 command=self._clear_recents,
             ).pack(fill="x")
 
+        # Reporte de bóveda local (.txt)
+        ctk.CTkFrame(lc_in, height=1, fg_color=theme.border_color).pack(fill="x", pady=14)
+        ctk.CTkLabel(
+            lc_in,
+            text="Reporte de bóveda local (.txt)",
+            text_color=theme.on_surface,
+            font=font_body(13, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            lc_in,
+            text="Genera un .txt con el árbol de carpetas y la tabla ID → ruta de la bóveda local abierta. "
+            "Se guarda en Descargas\\Mixcoara\\reportes.",
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        ).pack(fill="x", pady=(4, 10))
+        local_open = bool(self.app.local_session_id)
+        self._local_report_btn = make_secondary_button(
+            lc_in,
+            theme,
+            text="Exportar reporte de bóveda local (.txt)",
+            command=self._export_local_report,
+            state="normal" if local_open else "disabled",
+        )
+        self._local_report_btn.pack(fill="x")
+        if not local_open:
+            ctk.CTkLabel(
+                lc_in,
+                text="Abre primero una bóveda local para poder exportar el reporte.",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+                anchor="w",
+            ).pack(fill="x", pady=(4, 0))
+
     def _render_passphrase_card(self, body: ctk.CTkFrame) -> None:
         theme = self.app.theme
         card = make_card(body, theme)
@@ -372,6 +409,7 @@ class SettingsTab(ctk.CTkFrame):
                     self.app.set_status("")
                     if res.ok:
                         _invalidate_quick(self.app)
+                        self.app.cloud_verified_password = nueva
                         cur_pw.clear()
                         new_pw.clear()
                         rep_pw.clear()
@@ -469,6 +507,44 @@ class SettingsTab(ctk.CTkFrame):
                     )
 
             self.app.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _export_local_report(self) -> None:
+        sid = self.app.local_session_id
+        if not sid:
+            return
+        self._local_report_btn.configure(state="disabled", text="Generando reporte…")
+        self.app.set_status("Generando reporte .txt de la bóveda local…")
+
+        def _worker() -> None:
+            ok, data, msg = backend.local_dispatch("report", {"sid": sid})
+
+            def _done() -> None:
+                self.app.set_status("")
+                if self._local_report_btn.winfo_exists():
+                    self._local_report_btn.configure(
+                        state="normal", text="Exportar reporte de bóveda local (.txt)"
+                    )
+                if ok:
+                    path = str(data.get("export_path") or "")
+                    MessageModal(
+                        self.app,
+                        self.app.theme,
+                        title="Reporte de bóveda local generado",
+                        message=f"Reporte guardado en:\n{path}",
+                        open_path=path,
+                    )
+                else:
+                    MessageModal(
+                        self.app,
+                        self.app.theme,
+                        title="Error al exportar reporte",
+                        message=msg,
+                        is_error=True,
+                    )
+
+            self.app.run_on_ui(_done)
 
         threading.Thread(target=_worker, daemon=True).start()
 

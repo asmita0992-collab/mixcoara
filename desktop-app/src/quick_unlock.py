@@ -98,6 +98,29 @@ def hello_available() -> bool:
     return win_hello.is_available()
 
 
+def was_offered(vault_id: str) -> bool:
+    with _lock:
+        offered = _load().get("_offered")
+    return isinstance(offered, list) and vault_hash(vault_id) in offered
+
+
+def mark_offered(vault_id: str) -> None:
+    h = vault_hash(vault_id)
+    with _lock:
+        data = _load()
+        offered = data.get("_offered")
+        if not isinstance(offered, list):
+            offered = []
+        if h not in offered:
+            offered.append(h)
+            data["_offered"] = offered
+            _save(data)
+
+
+def should_offer_hello(vault_id: str) -> bool:
+    return hello_available() and method_for(vault_id) is None and not was_offered(vault_id)
+
+
 def method_for(vault_id: str) -> Optional[str]:
     with _lock:
         rec = _load().get(vault_hash(vault_id))

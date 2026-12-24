@@ -18,6 +18,7 @@ import io
 import os
 import sys
 import json
+import stat
 import time
 import uuid
 import base64
@@ -26,6 +27,7 @@ import getpass
 import threading
 import requests
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 from requests.auth import HTTPBasicAuth
 from requests.utils import quote, unquote, urlparse
 import xml.etree.ElementTree as ET
@@ -37,6 +39,7 @@ from Cryptodome.Random import get_random_bytes
 
 import mixcoara_claves as mc
 import mixcoara_config as cfgm
+import mixcoara_fechas as fechas
 import mixcoara_registro as reg
 from mixcoara_claves import ErrorBoveda, Llaves
 
@@ -625,6 +628,10 @@ class ClienteWebDAV:
 
     def listar_detalle(self, rel: str) -> List[Tuple[str, bool, int]]:
         """Devuelve [(nombre, es_dir, tamaño)] del contenido de una carpeta."""
+        return [(n, d, t) for n, d, t, _m in self.listar_detalle_con_fecha(rel)]
+
+    def listar_detalle_con_fecha(self, rel: str) -> List[Tuple[str, bool, int, float]]:
+        """Devuelve [(nombre, es_dir, tamaño, mtime_ts)] del contenido de una carpeta."""
         r = self._abrir("PROPFIND", rel, data=b"", headers={"Depth": "1"}, timeout=60)
         try:
             if self._codigo(r) not in (200, 207):
@@ -654,7 +661,14 @@ class ClienteWebDAV:
                 tam = int(tam_el.text) if tam_el is not None and tam_el.text else 0
             except ValueError:
                 tam = 0
-            salida.append((nombre, es_dir, tam))
+            mtime_ts = 0.0
+            lm_el = resp.find(".//{DAV:}getlastmodified")
+            if lm_el is not None and lm_el.text:
+                try:
+                    mtime_ts = float(parsedate_to_datetime(lm_el.text.strip()).timestamp())
+                except Exception:
+                    mtime_ts = 0.0
+            salida.append((nombre, es_dir, tam, mtime_ts))
         return salida
 
     def borrar(self, rel: str) -> bool:
@@ -882,11 +896,63 @@ def _detalle(dav) -> str:
     return f" ({e})" if e else ""
 
 
+def _eliminar_origen_seguro(path: Path) -> None:
+    """Elimina archivo o carpeta origen tras subida exitosa (maneja solo lectura en Windows)."""
+    def _onerror(func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            raise
+
+    if path.is_dir():
+        shutil.rmtree(path, onerror=_onerror)
+    elif path.exists():
+        try:
+            path.unlink()
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            path.unlink()
+
+
+def subir_meta_archivo(dav: ClienteWebDAV, llaves: Llaves, id_arch: str, mtime: float) -> None:
+    """Guarda d/<id_arch>/meta.gcm cifrado con la fecha original del archivo."""
+    if not mtime or mtime <= 0:
+        return
+    try:
+        payload = json.dumps({"mtime": float(mtime)}, separators=(",", ":")).encode("utf-8")
+        nonce = get_random_bytes(GCM_NONCE_SIZE)
+        c = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce)
+        c.update(f"{id_arch}:meta".encode("utf-8"))
+        ct, tag = c.encrypt_and_digest(payload)
+        dav.put_bytes(f"d/{id_arch}/meta.gcm", nonce + ct + tag)
+    except Exception as ex:
+        reg.aviso("subida_meta_fallo", id=id_arch, causa=f"{type(ex).__name__}: {ex}")
+
+
+def leer_meta_archivo(dav: ClienteWebDAV, llaves: Llaves, id_arch: str) -> float:
+    """Lee d/<id_arch>/meta.gcm si existe y devuelve el timestamp mtime (o 0.0)."""
+    try:
+        blob = dav.get_bytes(f"d/{id_arch}/meta.gcm")
+        if not blob or len(blob) < GCM_NONCE_SIZE + GCM_TAG_SIZE:
+            return 0.0
+        nonce = blob[:GCM_NONCE_SIZE]
+        ct = blob[GCM_NONCE_SIZE:-GCM_TAG_SIZE]
+        tag = blob[-GCM_TAG_SIZE:]
+        c = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce)
+        c.update(f"{id_arch}:meta".encode("utf-8"))
+        data = json.loads(c.decrypt_and_verify(ct, tag).decode("utf-8"))
+        return float(data.get("mtime") or 0.0)
+    except Exception:
+        return 0.0
+
+
 def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
                   verificar: bool = False, prog: Optional[Progreso] = None,
                   resumen: Optional[dict] = None,
                   uuid_dir: Optional[str] = None,
-                  tmp_dir: Optional[Path] = None) -> dict:
+                  tmp_dir: Optional[Path] = None,
+                  eliminar_origen: bool = False) -> dict:
     prog = prog or Progreso()
     t0_prep_init = time.monotonic()
     if not carpeta.is_dir():
@@ -948,6 +1014,7 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
 
     def _subir_archivo(ruta: Path, uuid_dir: str):
         id_arch = str(uuid.uuid4())
+        mtime_archivo = fechas.obtener_fecha_archivo(ruta)
         motivo = None
         logrado = False
         t_prep_arch = 0.0
@@ -961,6 +1028,7 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
                 return
 
             tam_archivo = _tam_seguro(ruta)
+            mtime_archivo = fechas.obtener_fecha_archivo(ruta)
             prog.poner("preparando y cifrando", ruta.name)
 
             if not dav.mkcol(f"d/{id_arch}") or not dav.put_bytes(f"d/{id_arch}/dir.c9r", (id_arch + "\n").encode()):
@@ -1079,6 +1147,8 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
                         prog.segundos_validacion += dt_val
 
             t0_reg = time.monotonic()
+            if mtime_archivo > 0:
+                subir_meta_archivo(dav, llaves, id_arch, mtime_archivo)
             ok_reg = dav.put_bytes(f"d/{uuid_dir}/{nombre_cif}", (id_arch + "\n").encode())
             dt_reg = time.monotonic() - t0_reg
             t_red_arch += dt_reg
@@ -1137,6 +1207,14 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
 
     prog.poner("", "")
     prog.refrescar(True)
+    if eliminar_origen and not res["fallidos"] and res["ok"] > 0:
+        try:
+            _eliminar_origen_seguro(carpeta)
+            res["origen_eliminado"] = True
+            reg.info("subida_origen_eliminado", origen=str(carpeta))
+        except Exception as ex:
+            res["fallidos"].append((str(carpeta), f"No se pudo eliminar carpeta original: {ex}"))
+            reg.aviso("subida_origen_no_eliminado", origen=str(carpeta), causa=str(ex))
     res["bytes"] = prog.bytes_hechos
     t_subida_exclusiva = prog.transcurrido_subida()
     if t_subida_exclusiva <= 0:
@@ -1161,7 +1239,8 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
 def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
                   verificar: bool = False, prog: Optional[Progreso] = None,
                   uuid_dir: Optional[str] = None,
-                  tmp_dir: Optional[Path] = None) -> dict:
+                  tmp_dir: Optional[Path] = None,
+                  eliminar_origen: bool = False) -> dict:
     """Sube UN archivo suelto a la raíz de la bóveda usando multipart en RAM."""
     prog = prog or Progreso()
     t0_prep = time.monotonic()
@@ -1174,6 +1253,7 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
         raise ErrorBoveda(f"Ya existe '{ruta.name}' en la carpeta de destino.")
 
     tam_archivo = _tam_seguro(ruta)
+    mtime_archivo = fechas.obtener_fecha_archivo(ruta)
     partes_estimadas = max(1, (tam_archivo + TAM_PARTE_BYTES - 1) // TAM_PARTE_BYTES)
     dt_init = time.monotonic() - t0_prep
     prog.iniciar("Subiendo", 1, 0, tam_archivo + partes_estimadas * (GCM_NONCE_SIZE + GCM_TAG_SIZE))
@@ -1306,6 +1386,8 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
 
             if not motivo:
                 t0_reg = time.monotonic()
+                if mtime_archivo > 0:
+                    subir_meta_archivo(dav, llaves, id_arch, mtime_archivo)
                 ok_reg = dav.put_bytes(f"d/{destino_dir}/{nombre_cif}", (id_arch + "\n").encode())
                 dt_reg = time.monotonic() - t0_reg
                 t_red_arch += dt_reg
@@ -1314,6 +1396,14 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
                     dav.borrar(f"d/{id_arch}")
                 else:
                     res["ok"] += 1
+                    if eliminar_origen:
+                        try:
+                            _eliminar_origen_seguro(ruta)
+                            res["origen_eliminado"] = True
+                            reg.info("subida_origen_eliminado", origen=str(ruta))
+                        except Exception as ex:
+                            res["fallidos"].append((str(ruta), f"Subido, pero no se pudo eliminar el original: {ex}"))
+                            reg.aviso("subida_origen_no_eliminado", origen=str(ruta), causa=str(ex))
     finally:
         res["segundos_preparacion"] = round(t_prep_arch, 2)
         res["segundos_subida_red"] = round(t_red_arch, 2)
@@ -1354,7 +1444,8 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
 def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
                    verificar: bool = False, prog: Optional[Progreso] = None,
                    uuid_dir: Optional[str] = None,
-                   tmp_dir: Optional[Path] = None) -> dict:
+                   tmp_dir: Optional[Path] = None,
+                   eliminar_origen: bool = False) -> dict:
     """Sube VARIOS archivos sueltos a la carpeta indicada usando multipart en RAM."""
     prog = prog or Progreso()
     t0_prep = time.monotonic()
@@ -1400,6 +1491,7 @@ def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
             continue
 
         id_arch = str(uuid.uuid4())
+        mtime_archivo = fechas.obtener_fecha_archivo(ruta)
         motivo = None
         subido_ok = False
         t_prep_arch = 0.0
@@ -1518,6 +1610,8 @@ def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
 
                     if not motivo:
                         t0_reg = time.monotonic()
+                        if mtime_archivo > 0:
+                            subir_meta_archivo(dav, llaves, id_arch, mtime_archivo)
                         ok_reg = dav.put_bytes(f"d/{destino_dir}/{nombre_cif}", (id_arch + "\n").encode())
                         dt_reg = time.monotonic() - t0_reg
                         t_red_arch += dt_reg
@@ -1527,6 +1621,13 @@ def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
                         else:
                             res["ok"] += 1
                             subido_ok = True
+                            if eliminar_origen:
+                                try:
+                                    _eliminar_origen_seguro(ruta)
+                                    reg.info("subida_origen_eliminado", origen=str(ruta))
+                                except Exception as ex:
+                                    res["fallidos"].append((str(ruta), f"Subido, pero no se pudo eliminar el original: {ex}"))
+                                    reg.aviso("subida_origen_no_eliminado", origen=str(ruta), causa=str(ex))
         finally:
             t_prep_total += t_prep_arch
             t_red_total += t_red_arch
@@ -1584,6 +1685,7 @@ def cifrar_archivo_local(origen: Path, clave_gcm: bytes, destino: Path) -> Path:
     cifrador = AES.new(clave_gcm, AES.MODE_GCM, nonce=nonce)
     cifrador.update(identificador.encode("ascii"))
     t0 = time.monotonic()
+    mtime_orig = fechas.obtener_fecha_archivo(origen)
     try:
         with origen.open("rb") as entrada, temporal.open("wb") as salida:
             salida.write(LOCAL_MAGIC)
@@ -1593,6 +1695,8 @@ def cifrar_archivo_local(origen: Path, clave_gcm: bytes, destino: Path) -> Path:
                 salida.write(cifrador.encrypt(bloque))
             salida.write(cifrador.digest())
         os.replace(temporal, destino)
+        if mtime_orig > 0:
+            fechas.preservar_fechas(mtime_orig, destino)
         reg.info("cifrado_local_ok", origen=origen, destino=destino,
                  bytes=destino.stat().st_size, segundos_cifrado=round(time.monotonic() - t0, 2))
         return destino
@@ -1606,6 +1710,7 @@ def descifrar_archivo_local(origen: Path, clave_gcm: bytes, destino: Path) -> Pa
     """Descifra un archivo .Mixcoara y no conserva salida si falla GCM."""
     temporal = destino.with_name(destino.name + ".parcial")
     t0 = time.monotonic()
+    mtime_orig = fechas.obtener_fecha_archivo(origen)
     try:
         with origen.open("rb") as entrada:
             if entrada.readline() != LOCAL_MAGIC:
@@ -1634,6 +1739,8 @@ def descifrar_archivo_local(origen: Path, clave_gcm: bytes, destino: Path) -> Pa
                     restante -= len(bloque)
             cifrador.verify(tag)
         os.replace(temporal, destino)
+        if mtime_orig > 0:
+            fechas.preservar_fechas(mtime_orig, destino)
         reg.info("descifrado_local_ok", origen=origen, destino=destino,
                  bytes=destino.stat().st_size, segundos_descifrado=round(time.monotonic() - t0, 2))
         return destino
@@ -1785,6 +1892,9 @@ def restaurar(dav: ClienteWebDAV, llaves: Llaves, destino: Path,
                 if error_descarga:
                     (destino / rel).unlink(missing_ok=True)
                 else:
+                    mtime_meta = leer_meta_archivo(dav, llaves, uuid_h)
+                    if mtime_meta > 0:
+                        fechas.preservar_fechas(mtime_meta, destino / rel)
                     res["archivos"] += 1
             except Exception as e:
                 res["errores"].append((str(rel), f"error general de restauración multipart: {e}"))
@@ -1798,6 +1908,9 @@ def restaurar(dav: ClienteWebDAV, llaves: Llaves, destino: Path,
                 t0_dec = time.monotonic()
                 prog.poner("descifrando legado", rel.name)
                 if descifrar_contenido(tmp, llaves.gcm, destino / rel, uuid_h):
+                    mtime_meta = leer_meta_archivo(dav, llaves, uuid_h)
+                    if mtime_meta > 0:
+                        fechas.preservar_fechas(mtime_meta, destino / rel)
                     res["archivos"] += 1
                 else:
                     res["errores"].append((str(rel), "falló el descifrado (GCM legado)"))
@@ -1808,6 +1921,14 @@ def restaurar(dav: ClienteWebDAV, llaves: Llaves, destino: Path,
 
     prog.poner("", "")
     prog.refrescar(True)
+    if eliminar_origen and not res["fallidos"] and res["ok"] > 0:
+        try:
+            _eliminar_origen_seguro(carpeta)
+            res["origen_eliminado"] = True
+            reg.info("subida_origen_eliminado", origen=str(carpeta))
+        except Exception as ex:
+            res["fallidos"].append((str(carpeta), f"No se pudo eliminar carpeta original: {ex}"))
+            reg.aviso("subida_origen_no_eliminado", origen=str(carpeta), causa=str(ex))
     res["bytes"] = prog.bytes_hechos
     res["segundos"] = prog.transcurrido()
     res["segundos_preparacion"] = round(prog.segundos_preparacion, 2)

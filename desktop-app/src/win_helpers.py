@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime
 import os
 import subprocess
 from pathlib import Path
@@ -49,6 +50,24 @@ def format_bytes(size: int | float) -> str:
         if n < 1024.0 or unit == "TB":
             return f"{n:.1f} {unit}"
     return f"{n:.1f} TB"
+
+
+def format_datetime(timestamp: float | int) -> str:
+    try:
+        ts = float(timestamp or 0)
+        if ts <= 0:
+            return ""
+        return datetime.fromtimestamp(ts).strftime("%d/%m/%Y %H:%M")
+    except Exception:
+        return ""
+
+
+def format_file_meta(size: int | float, mtime: float | int = 0, is_dir: bool = False) -> str:
+    dt_str = format_datetime(mtime)
+    if is_dir:
+        return f"Carpeta · {dt_str}" if dt_str else "Carpeta"
+    sz_str = format_bytes(size)
+    return f"{sz_str} · {dt_str}" if dt_str else sz_str
 
 
 def format_seconds(seconds: float | int) -> str:

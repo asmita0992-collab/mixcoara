@@ -10,15 +10,17 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 import customtkinter as ctk
 
 from .. import backend, paths, quick_unlock
-from ..quick_unlock_ui import attempt_quick_unlock
+from ..quick_unlock_ui import attempt_quick_unlock, offer_hello_if_needed
 from ..secure_store import VaultConfig
 from ..widgets import (
     BaseModal,
     ConfirmModal,
+    FolderPickerModal,
     HeroCard,
     MessageModal,
     PasswordEntry,
     SummaryModal,
+    TextPromptModal,
     font_body,
     font_mono,
     font_small,
@@ -32,7 +34,7 @@ from ..widgets import (
     make_secondary_button,
     make_section_label,
 )
-from ..win_helpers import format_bytes
+from ..win_helpers import format_bytes, format_file_meta
 
 if TYPE_CHECKING:
     from ..app import MixcoaraDesktopApp
@@ -58,10 +60,10 @@ class _UploadModal(BaseModal):
         master,
         app: "MixcoaraDesktopApp",
         is_folder: bool,
-        on_submit: Callable[[str, bool], None],
+        on_submit: Callable[[str, bool, bool], None],
     ) -> None:
         title = "Subir carpeta completa" if is_folder else "Subir archivo a la bóveda"
-        super().__init__(master, app.theme, title, width=520, height=320)
+        super().__init__(master, app.theme, title, width=520, height=360)
         theme = app.theme
 
         box = ctk.CTkFrame(self, fg_color="transparent")
@@ -118,7 +120,20 @@ class _UploadModal(BaseModal):
             checkmark_color=theme.on_primary,
             border_color=theme.border_color,
             font=font_body(12),
-        ).pack(anchor="w", pady=(6, 16))
+        ).pack(anchor="w", pady=(6, 8))
+
+        delete_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            box,
+            text="Destruir (eliminar) el original tras subir correctamente",
+            variable=delete_var,
+            text_color=theme.on_surface,
+            fg_color=theme.danger_bg,
+            hover_color=theme.danger_hover,
+            checkmark_color="#FFFFFF",
+            border_color=theme.border_color,
+            font=font_body(12),
+        ).pack(anchor="w", pady=(0, 14))
 
         btn_row = ctk.CTkFrame(box, fg_color="transparent")
         btn_row.pack(side="bottom", fill="x")
@@ -136,7 +151,7 @@ class _UploadModal(BaseModal):
                 )
                 return
             self.destroy()
-            on_submit(str(p), bool(verify_var.get()))
+            on_submit(str(p), bool(verify_var.get()), bool(delete_var.get()))
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -155,10 +170,10 @@ class _MultiUploadModal(BaseModal):
         self,
         master,
         app: "MixcoaraDesktopApp",
-        on_submit: Callable[[List[str], bool], None],
+        on_submit: Callable[[List[str], bool, bool], None],
     ) -> None:
         title = "Subir varios archivos a la bóveda"
-        super().__init__(master, app.theme, title, width=560, height=485)
+        super().__init__(master, app.theme, title, width=560, height=520)
         theme = app.theme
         self._selected: List[str] = []
 
@@ -292,7 +307,20 @@ class _MultiUploadModal(BaseModal):
             checkmark_color=theme.on_primary,
             border_color=theme.border_color,
             font=font_body(12),
-        ).pack(anchor="w", pady=(2, 12))
+        ).pack(anchor="w", pady=(2, 6))
+
+        delete_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            box,
+            text="Destruir (eliminar) los originales tras subir correctamente",
+            variable=delete_var,
+            text_color=theme.on_surface,
+            fg_color=theme.danger_bg,
+            hover_color=theme.danger_hover,
+            checkmark_color="#FFFFFF",
+            border_color=theme.border_color,
+            font=font_body(12),
+        ).pack(anchor="w", pady=(0, 10))
 
         btn_row = ctk.CTkFrame(box, fg_color="transparent")
         btn_row.pack(side="bottom", fill="x")
@@ -332,7 +360,7 @@ class _MultiUploadModal(BaseModal):
                 seen_names.add(p.name)
                 valid.append(str(p))
             self.destroy()
-            on_submit(valid, bool(verify_var.get()))
+            on_submit(valid, bool(verify_var.get()), bool(delete_var.get()))
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -679,10 +707,14 @@ class VaultTab(ctk.CTkFrame):
                         return
                     sid = (res.data or {}).get("session_id", "")
                     self.app.cloud_session_id = sid
+                    self.app.cloud_verified_password = phrase
                     self.app.cloud_visible = False
+                    self.app.cloud_search_query = ""
                     self.app.cloud_selected_ids.clear()
                     self.app.cloud_screen = "VAULT"
                     self._load_directory(sid, "", is_root=True)
+                    if not quick_state["used"]:
+                        self.app.after(250, lambda v=_vid, pw=phrase: offer_hello_if_needed(self.app, v, pw))
 
                 self.app.run_on_ui(_done)
 
@@ -769,6 +801,7 @@ class VaultTab(ctk.CTkFrame):
                         return
                     data = res.data or {}
                     self.app.cloud_session_id = data.get("session_id")
+                    self.app.cloud_verified_password = p1
                     self.app.cloud_recovery_key = data.get("recovery_key", "")
                     self.app.cloud_screen = "RECOVERY_KEY"
                     self.render()
@@ -901,6 +934,7 @@ class VaultTab(ctk.CTkFrame):
                     ]
                 self.app.cloud_entries = list(data.get("entries") or [])
                 self.app.cloud_selected_ids.clear()
+                self.app.cloud_search_query = ""
                 self.render()
 
             self.app.run_on_ui(_done)
@@ -997,7 +1031,7 @@ class VaultTab(ctk.CTkFrame):
                         bc_row, text=" / ", text_color=theme.on_surface_variant, font=font_small(12)
                     ).pack(side="left")
 
-        # Botones Subir archivo / Subir varios archivos / Subir carpeta
+        # Botones Subir archivo / Subir varios archivos / Subir carpeta / Nueva carpeta
         up_row = ctk.CTkFrame(body, fg_color="transparent")
         up_row.pack(fill="x", pady=(0, 12))
         make_primary_button(
@@ -1006,15 +1040,15 @@ class VaultTab(ctk.CTkFrame):
             text="Subir archivo",
             command=lambda: self._open_upload(is_folder=False),
             state="disabled" if self._busy_local else "normal",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ).pack(side="left", fill="x", expand=True, padx=(0, 5))
         make_secondary_button(
             up_row,
             theme,
-            text="Subir varios archivos",
+            text="Varios archivos",
             height=40,
             command=self._open_upload_multiple,
             state="disabled" if self._busy_local else "normal",
-        ).pack(side="left", fill="x", expand=True, padx=6)
+        ).pack(side="left", fill="x", expand=True, padx=5)
         make_secondary_button(
             up_row,
             theme,
@@ -1022,7 +1056,15 @@ class VaultTab(ctk.CTkFrame):
             height=40,
             command=lambda: self._open_upload(is_folder=True),
             state="disabled" if self._busy_local else "normal",
-        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        ).pack(side="left", fill="x", expand=True, padx=5)
+        make_secondary_button(
+            up_row,
+            theme,
+            text="+ Nueva carpeta",
+            height=40,
+            command=self._create_cloud_folder,
+            state="disabled" if self._busy_local else "normal",
+        ).pack(side="left", fill="x", expand=True, padx=(5, 0))
 
         # Barra de selección (cuando hay elementos marcados)
         if visible and selected:
@@ -1045,16 +1087,23 @@ class VaultTab(ctk.CTkFrame):
             ).pack(side="left")
 
             make_accent_button(
-                sr, theme, text="Descargar", width=110, height=32, command=self._download_selected
+                sr, theme, text="Descargar", width=102, height=32, command=self._download_selected
             ).pack(side="right", padx=(6, 0))
             make_danger_button(
-                sr, theme, text="Borrar", width=86, height=32, command=self._confirm_delete
-            ).pack(side="right", padx=6)
-            make_secondary_button(
-                sr, theme, text="Todo", width=72, height=32, command=self._select_all
+                sr, theme, text="Borrar", width=76, height=32, command=self._confirm_delete
             ).pack(side="right", padx=4)
             make_secondary_button(
-                sr, theme, text="Limpiar", width=78, height=32, command=self._clear_selection
+                sr, theme, text="Mover", width=74, height=32, command=self._move_selected
+            ).pack(side="right", padx=4)
+            if len(selected) == 1:
+                make_secondary_button(
+                    sr, theme, text="Renombrar", width=90, height=32, command=self._rename_selected
+                ).pack(side="right", padx=4)
+            make_secondary_button(
+                sr, theme, text="Todo", width=66, height=32, command=self._select_all
+            ).pack(side="right", padx=4)
+            make_secondary_button(
+                sr, theme, text="Limpiar", width=72, height=32, command=self._clear_selection
             ).pack(side="right", padx=4)
 
         if self._busy_local:
@@ -1077,27 +1126,36 @@ class VaultTab(ctk.CTkFrame):
             ).pack(fill="x")
             return
 
-        # Carpeta vacía
-        if not self._busy_local and not entries:
-            empty = make_card(body, theme, alt=True)
-            empty.pack(fill="x", pady=8)
-            ctk.CTkLabel(
-                empty,
-                text="Carpeta vacía",
-                text_color=theme.on_surface,
-                font=font_title(16, bold=True),
-            ).pack(pady=(22, 4))
-            ctk.CTkLabel(
-                empty,
-                text="Sube archivos o carpetas usando los botones superiores.",
-                text_color=theme.on_surface_variant,
-                font=font_body(12),
-            ).pack(pady=(0, 22))
-            return
+        # Barra de búsqueda en la carpeta actual (WebDAV)
+        search_row = ctk.CTkFrame(body, fg_color="transparent")
+        search_row.pack(fill="x", pady=(0, 12))
+        search_var = ctk.StringVar(value=self.app.cloud_search_query)
+        search_entry = make_entry(
+            search_row,
+            theme,
+            placeholder="Buscar archivos o carpetas en esta carpeta…",
+            textvariable=search_var,
+        )
+        search_entry.pack(side="left", fill="x", expand=True)
 
-        # Lista de elementos
-        for entry in entries:
-            self._render_entry_row(body, entry)
+        self._cloud_list_holder = ctk.CTkFrame(body, fg_color="transparent")
+        self._cloud_list_holder.pack(fill="both", expand=True)
+
+        def _apply_filter(*_args) -> None:
+            q = search_var.get().strip()
+            self.app.cloud_search_query = q
+            self._render_cloud_entries_list()
+
+        def _clear_filter() -> None:
+            search_var.set("")
+            _apply_filter()
+
+        search_entry.bind("<KeyRelease>", _apply_filter)
+        make_secondary_button(
+            search_row, theme, text="✕", width=36, height=38, command=_clear_filter
+        ).pack(side="left", padx=(6, 0))
+
+        self._render_cloud_entries_list()
 
         # Botón "Descargar todo"
         if entries:
@@ -1110,6 +1168,43 @@ class VaultTab(ctk.CTkFrame):
                 command=self._download_all,
                 state="disabled" if self._busy_local else "normal",
             ).pack(fill="x", pady=(4, 10))
+
+    def _render_cloud_entries_list(self) -> None:
+        holder = getattr(self, "_cloud_list_holder", None)
+        if holder is None or not holder.winfo_exists():
+            return
+        for child in holder.winfo_children():
+            child.destroy()
+        theme = self.app.theme
+        entries = self.app.cloud_entries
+        q = self.app.cloud_search_query.strip().casefold()
+        filtered = [e for e in entries if q in str(e.get("name", "")).casefold()] if q else entries
+
+        # Carpeta vacía o sin coincidencias
+        if not self._busy_local and not filtered:
+            empty = make_card(holder, theme, alt=True)
+            empty.pack(fill="x", pady=8)
+            ctk.CTkLabel(
+                empty,
+                text="Sin coincidencias" if q else "Carpeta vacía",
+                text_color=theme.on_surface,
+                font=font_title(16, bold=True),
+            ).pack(pady=(22, 4))
+            ctk.CTkLabel(
+                empty,
+                text=(
+                    "No se encontraron elementos que coincidan con tu búsqueda."
+                    if q
+                    else "Sube archivos o carpetas usando los botones superiores."
+                ),
+                text_color=theme.on_surface_variant,
+                font=font_body(12),
+            ).pack(pady=(0, 22))
+            return
+
+        # Lista de elementos
+        for entry in filtered:
+            self._render_entry_row(holder, entry)
 
     def _render_entry_row(self, parent: ctk.CTkFrame, entry: Dict[str, Any]) -> None:
         theme = self.app.theme
@@ -1168,7 +1263,7 @@ class VaultTab(ctk.CTkFrame):
         name_lbl.pack(fill="x")
         sub_lbl = ctk.CTkLabel(
             info,
-            text="Carpeta · doble clic o Abrir para explorar" if is_dir else format_bytes(int(entry.get("size") or 0)),
+            text=format_file_meta(int(entry.get("size") or 0), float(entry.get("mtime") or 0), is_dir=is_dir),
             text_color=theme.on_surface_variant,
             font=font_small(11),
             anchor="w",
@@ -1244,18 +1339,156 @@ class VaultTab(ctk.CTkFrame):
     def _lock_vault(self) -> None:
         self.app.lock_cloud_vault(go_unlock=True)
 
+    def _create_cloud_folder(self) -> None:
+        sid = self.app.cloud_session_id
+        if not sid or self._busy_local:
+            return
+        parent_id = self._current_dir_id()
+
+        def _submit(name: str) -> None:
+            self._busy_local = True
+            self.app.set_status("Creando carpeta en la nube…")
+            self.render()
+
+            def _worker() -> None:
+                res = backend.create_folder(sid, parent_id, name)
+
+                def _done() -> None:
+                    self._busy_local = False
+                    self.app.set_status("")
+                    if not res.ok:
+                        self.render()
+                        MessageModal(
+                            self.app, self.app.theme, "No se pudo crear la carpeta", res.message, is_error=True
+                        )
+                    else:
+                        self.refresh_directory()
+
+                self.app.run_on_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        TextPromptModal(
+            self.app,
+            self.app.theme,
+            title="Nueva carpeta en la nube",
+            message="Se creará cifrada dentro de la carpeta actual de la bóveda WebDAV.",
+            label="Nombre de la carpeta",
+            confirm_text="Crear",
+            on_submit=_submit,
+        )
+
+    def _rename_selected(self) -> None:
+        sid = self.app.cloud_session_id
+        selected = [e for e in self.app.cloud_entries if str(e["id"]) in self.app.cloud_selected_ids]
+        if not sid or len(selected) != 1 or self._busy_local:
+            return
+        entry = selected[0]
+
+        def _submit(new_name: str) -> None:
+            self._busy_local = True
+            self.app.set_status("Renombrando elemento en la nube…")
+            self.render()
+
+            def _worker() -> None:
+                res = backend.rename_entry(sid, entry, new_name)
+
+                def _done() -> None:
+                    self._busy_local = False
+                    self.app.set_status("")
+                    if not res.ok:
+                        self.render()
+                        MessageModal(self.app, self.app.theme, "No se pudo renombrar", res.message, is_error=True)
+                    else:
+                        self.app.cloud_selected_ids.clear()
+                        self.refresh_directory()
+
+                self.app.run_on_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        TextPromptModal(
+            self.app,
+            self.app.theme,
+            title="Renombrar elemento",
+            message=f"Nuevo nombre para «{entry['name']}»:",
+            label="Nombre",
+            initial=str(entry["name"]),
+            confirm_text="Renombrar",
+            on_submit=_submit,
+        )
+
+    def _move_selected(self) -> None:
+        sid = self.app.cloud_session_id
+        selected = [e for e in self.app.cloud_entries if str(e["id"]) in self.app.cloud_selected_ids]
+        if not sid or not selected or self._busy_local:
+            return
+
+        self._busy_local = True
+        self.app.set_status("Leyendo carpetas de la bóveda…")
+        self.render()
+
+        def _worker_dirs() -> None:
+            res = backend.list_folders(sid)
+
+            def _show_picker() -> None:
+                self._busy_local = False
+                self.app.set_status("")
+                self.render()
+                if not res.ok:
+                    MessageModal(self.app, self.app.theme, "Error", res.message, is_error=True)
+                    return
+                dirs = list((res.data or {}).get("dirs") or [])
+                excl = {str(e["id"]) for e in selected if e.get("is_directory")}
+
+                def _do_move(target_dir_id: str) -> None:
+                    self._busy_local = True
+                    self.app.set_status("Moviendo elementos en la nube…")
+                    self.render()
+
+                    def _w() -> None:
+                        mres = backend.move_entries(sid, selected, target_dir_id)
+
+                        def _done_m() -> None:
+                            self._busy_local = False
+                            self.app.set_status("")
+                            errs = _parse_errors((mres.data or {}).get("errors") if isinstance(mres.data, dict) else [])
+                            if not mres.ok or errs:
+                                msg = "\n".join(errs) if errs else (mres.message or "No se pudo mover la selección.")
+                                MessageModal(self.app, self.app.theme, "Movimiento incompleto", msg, is_error=True)
+                            self.app.cloud_selected_ids.clear()
+                            self.refresh_directory()
+
+                        self.app.run_on_ui(_done_m)
+
+                    threading.Thread(target=_w, daemon=True).start()
+
+                FolderPickerModal(
+                    self.app,
+                    self.app.theme,
+                    title=f"Mover {len(selected)} elemento(s)",
+                    subtitle="Elige la carpeta destino dentro de la bóveda (instantáneo, sin volver a subir):",
+                    dirs=dirs,
+                    exclude_ids=excl,
+                    on_select=_do_move,
+                )
+
+            self.app.run_on_ui(_show_picker)
+
+        threading.Thread(target=_worker_dirs, daemon=True).start()
+
     def _open_upload(self, is_folder: bool) -> None:
         sid = self.app.cloud_session_id
         if not sid:
             return
         target_dir = self._current_dir_id()
 
-        def _start(local_path: str, verify: bool) -> None:
+        def _start(local_path: str, verify: bool, delete_source: bool) -> None:
             if is_folder:
                 self.app.run_webdav_transfer(
                     title="Subiendo carpeta",
                     launch_fn=lambda op_id: backend.upload_folder(
-                        sid, local_path, verify, target_dir, op_id
+                        sid, local_path, verify, target_dir, op_id, delete_source=delete_source
                     ),
                     on_completed=lambda res: self._show_upload_summary(res, is_folder=True),
                 )
@@ -1263,7 +1496,7 @@ class VaultTab(ctk.CTkFrame):
                 self.app.run_webdav_transfer(
                     title="Subiendo archivo",
                     launch_fn=lambda op_id: backend.upload_file(
-                        sid, local_path, verify, target_dir, op_id
+                        sid, local_path, verify, target_dir, op_id, delete_source=delete_source
                     ),
                     on_completed=lambda res: self._show_upload_summary(res, is_folder=False),
                 )
@@ -1276,11 +1509,11 @@ class VaultTab(ctk.CTkFrame):
             return
         target_dir = self._current_dir_id()
 
-        def _start(local_paths: List[str], verify: bool) -> None:
+        def _start(local_paths: List[str], verify: bool, delete_source: bool) -> None:
             self.app.run_webdav_transfer(
                 title=f"Subiendo {len(local_paths)} archivo(s)",
                 launch_fn=lambda op_id: backend.upload_files(
-                    sid, local_paths, verify, target_dir, op_id
+                    sid, local_paths, verify, target_dir, op_id, delete_source=delete_source
                 ),
                 on_completed=lambda res: self._show_upload_summary(
                     res, is_folder=False, is_multiple=True

@@ -16,6 +16,7 @@ data class VaultEntry(
     val id: String,
     val size: Long,
     val parentId: String,
+    val mtime: Double = 0.0,
 )
 
 data class BreadcrumbNode(val id: String, val name: String)

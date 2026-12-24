@@ -1,5 +1,5 @@
 # UTF-8
-# Información de versión de Mixcoara.exe (regenerada automáticamente por build_exe.ps1 desde mixcoara_info.VERSION)
+# Información de versión de Mixcoara.exe (generada desde mixcoara_info.VERSION)
 VSVersionInfo(
   ffi=FixedFileInfo(
     filevers=(3, 1, 0, 0),

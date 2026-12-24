@@ -77,12 +77,14 @@ class MixcoaraDesktopApp(ctk.CTk):
         self.crypto_error: str = ""
         self.cloud_screen: str = "CHECKING"
         self.cloud_session_id: Optional[str] = None
+        self.cloud_verified_password: Optional[str] = None
         self.cloud_recovery_key: str = ""
         self.cloud_root_uuid: str = ""
         self.cloud_breadcrumbs: List[Tuple[str, str]] = []
         self.cloud_entries: List[Dict[str, Any]] = []
         self.cloud_selected_ids: set[str] = set()
         self.cloud_visible: bool = False
+        self.cloud_search_query: str = ""
 
         # Transferencia WebDAV activa
         self._active_webdav_op_id: str = ""
@@ -90,12 +92,14 @@ class MixcoaraDesktopApp(ctk.CTk):
 
         # Estado Bóveda local
         self.local_session_id: str = ""
+        self.local_verified_password: Optional[str] = None
         self.local_path: str = ""
         self.local_parent: str = ""
         self.local_crumbs: List[Tuple[str, str]] = []
         self.local_entries: List[Dict[str, Any]] = []
         self.local_visible: bool = False
         self.local_legacy_mode: bool = False
+        self.local_search_query: str = ""
 
         # Bitácora
         self.log_text: str = ""
@@ -128,8 +132,8 @@ class MixcoaraDesktopApp(ctk.CTk):
                 fn = self._ui_queue.get_nowait()
                 try:
                     fn()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    backend.log_error("ui_callback_error", exc=exc)
         except queue.Empty:
             pass
         if not self._closing:
@@ -508,10 +512,12 @@ class MixcoaraDesktopApp(ctk.CTk):
         if sid:
             threading.Thread(target=lambda: backend.close_session(sid), daemon=True).start()
         self.cloud_session_id = None
+        self.cloud_verified_password = None
         self.cloud_visible = False
         self.cloud_entries = []
         self.cloud_breadcrumbs = []
         self.cloud_selected_ids.clear()
+        self.cloud_search_query = ""
         self.local_legacy_mode = False
         if go_unlock:
             self.cloud_screen = "UNLOCK"
@@ -527,11 +533,13 @@ class MixcoaraDesktopApp(ctk.CTk):
                 target=lambda: backend.local_dispatch("close", {"sid": sid}), daemon=True
             ).start()
         self.local_session_id = ""
+        self.local_verified_password = None
         self.local_path = ""
         self.local_parent = ""
         self.local_crumbs = []
         self.local_entries = []
         self.local_visible = False
+        self.local_search_query = ""
         if rerender and self.section == "workspace":
             self._mount_active_tab()
 
@@ -670,6 +678,8 @@ class MixcoaraDesktopApp(ctk.CTk):
             )
             return
         self._closing = True
+        self.cloud_verified_password = None
+        self.local_verified_password = None
         set_prevent_sleep(False)
         try:
             if self.cloud_session_id:

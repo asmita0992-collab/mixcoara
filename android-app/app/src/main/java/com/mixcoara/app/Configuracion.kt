@@ -262,6 +262,40 @@ fun ConfiguracionBasica(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                // --- Reporte de bóveda local ---
+                HorizontalDivider()
+                Text("Reporte de bóveda local", fontWeight = FontWeight.Bold)
+                Text(
+                    "Genera un .txt con el árbol de carpetas y la tabla ID → ruta " +
+                        "de la bóveda local abierta. Se guarda en Descargas/Mixcoara/reportes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ExportReportButton(
+                    enabled = !localState.busy && localState.session.isNotBlank(),
+                    onExport = {
+                        localModel.exportReport { path ->
+                            val context = activity.applicationContext
+                            Toast.makeText(
+                                context,
+                                if (path.isBlank()) {
+                                    "Reporte generado en Descargas/Mixcoara/reportes"
+                                } else {
+                                    "Reporte guardado en: $path"
+                                },
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    },
+                )
+                if (localState.session.isBlank()) {
+                    Text(
+                        "Abre primero una bóveda local para poder exportar el reporte.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }

@@ -93,7 +93,27 @@ DESCRIPCION = [
 
 # El más reciente primero. Formato: (versión, fecha, [cambios])
 CAMBIOS = [
-    ("3.1.0", "2026-12-24", [
+    ("3.1.0", "24-12-2026", [
+        "Administrador de archivos integrado en bóvedas locales y WebDAV (Windows y Android): "
+        "creación de carpetas nuevas, renombrado, movimiento instantáneo entre carpetas (sin recifrar ni volver a subir) "
+        "y borrado de elementos también en bóvedas locales.",
+        "Barra de búsqueda en Windows y Android tanto en bóveda local (búsqueda en toda la bóveda con ruta relativa) "
+        "como en WebDAV (filtrado instantáneo en la carpeta actual).",
+        "Opción (casilla) en Windows y Android para destruir/eliminar los archivos o carpetas originales "
+        "únicamente tras confirmarse que el cifrado o subida finalizó sin errores.",
+        "Preservación de la fecha más antigua en archivos de audio y vídeo (mixcoara_fechas.py): combina fechas del sistema, "
+        "exiftool (si está disponible) y lectura nativa del átomo mvhd en MP4/MOV/M4A/3GP, conservando y restaurando "
+        "las fechas originales al cifrar, subir, descargar y exportar.",
+        "Metadatos visibles unificados en Windows y Android (Local y WebDAV): tamaño legible (KB/MB/GB) y fecha/hora "
+        "del archivo en formato DD/MM/AAAA HH:MM.",
+        "Reporte de bóveda (.txt) habilitado también para bóvedas locales desde Configuración → Bóvedas locales "
+        "en Windows y Android (guardado en Descargas/Mixcoara/reportes/boveda_local_*.txt).",
+        "Bitácora técnica completa: ahora registra también todas las operaciones e incidentes de bóvedas locales, "
+        "errores de puente WebDAV, Windows Hello y callbacks de interfaz con traceback y códigos de error.",
+        "Windows: al activar Windows Hello o PIN desde una bóveda ya desbloqueada ya no vuelve a pedir la contraseña "
+        "maestra; además, al desbloquear una bóveda ofrece automáticamente activar Windows Hello (como la biometría en Android).",
+        "Windows: build_exe.ps1 limpia automáticamente desktop-app\\build\\Mixcoara al compilar y elimina la carpeta "
+        "desempaquetada desktop-app\\dist\\Mixcoara (_internal) una vez generado el instalador Mixcoara-Setup-X.Y.Z.exe.",
         "Cada importación o exportación (bóveda local y WebDAV) genera un reporte TXT en "
         "Descargas/Mixcoara/reportes/operaciones/ con el detalle de cada elemento, totales y duración, sin secretos.",
         "Windows: la carpeta de Descargas ahora es la real del sistema (también si está redirigida a OneDrive) "

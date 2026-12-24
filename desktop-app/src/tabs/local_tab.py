@@ -10,15 +10,18 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 import customtkinter as ctk
 
 from .. import backend, paths, quick_unlock
-from ..quick_unlock_ui import attempt_quick_unlock
+from ..quick_unlock_ui import attempt_quick_unlock, offer_hello_if_needed
 from ..widgets import (
     BaseModal,
+    ConfirmModal,
+    FolderPickerModal,
     HeroCard,
     MessageModal,
     PasswordEntry,
     ProgressModal,
     RecoveryKeyModal,
     SummaryModal,
+    TextPromptModal,
     font_body,
     font_mono,
     font_small,
@@ -31,7 +34,7 @@ from ..widgets import (
     make_secondary_button,
     make_section_label,
 )
-from ..win_helpers import format_bytes, set_prevent_sleep
+from ..win_helpers import format_bytes, format_file_meta, set_prevent_sleep
 
 if TYPE_CHECKING:
     from ..app import MixcoaraDesktopApp
@@ -177,10 +180,10 @@ class _LocalImportModal(BaseModal):
         master,
         app: "MixcoaraDesktopApp",
         is_folder: bool,
-        on_submit: Callable[[str], None],
+        on_submit: Callable[[str, bool], None],
     ) -> None:
         title = "Añadir carpeta a la bóveda local" if is_folder else "Añadir archivo a la bóveda local"
-        super().__init__(master, app.theme, title, width=520, height=265)
+        super().__init__(master, app.theme, title, width=520, height=310)
         theme = app.theme
 
         box = ctk.CTkFrame(self, fg_color="transparent")
@@ -191,7 +194,7 @@ class _LocalImportModal(BaseModal):
         ).pack(fill="x")
         ctk.CTkLabel(
             box,
-            text="El original no se elimina. El contenido se cifrará dentro de la carpeta actual de la bóveda.",
+            text="El contenido se cifrará dentro de la carpeta actual de la bóveda.",
             text_color=theme.on_surface_variant,
             font=font_small(12),
             anchor="w",
@@ -200,7 +203,7 @@ class _LocalImportModal(BaseModal):
         ).pack(fill="x", pady=(4, 12))
 
         row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(fill="x", pady=(0, 14))
+        row.pack(fill="x", pady=(0, 10))
         entry = make_entry(
             row,
             theme,
@@ -222,6 +225,19 @@ class _LocalImportModal(BaseModal):
             row, theme, text="Examinar…", width=105, height=38, command=_browse
         ).pack(side="left", padx=(8, 0))
 
+        delete_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            box,
+            text="Destruir (eliminar) el original tras cifrar correctamente",
+            variable=delete_var,
+            text_color=theme.on_surface,
+            fg_color=theme.danger_bg,
+            hover_color=theme.danger_hover,
+            checkmark_color="#FFFFFF",
+            border_color=theme.border_color,
+            font=font_body(12),
+        ).pack(anchor="w", pady=(4, 14))
+
         btn_row = ctk.CTkFrame(box, fg_color="transparent")
         btn_row.pack(side="bottom", fill="x")
 
@@ -238,7 +254,7 @@ class _LocalImportModal(BaseModal):
                 )
                 return
             self.destroy()
-            on_submit(str(p))
+            on_submit(str(p), bool(delete_var.get()))
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -253,10 +269,10 @@ class _LocalMultiImportModal(BaseModal):
         self,
         master,
         app: "MixcoaraDesktopApp",
-        on_submit: Callable[[List[str]], None],
+        on_submit: Callable[[List[str], bool], None],
     ) -> None:
         title = "Añadir varios archivos a la bóveda local"
-        super().__init__(master, app.theme, title, width=560, height=450)
+        super().__init__(master, app.theme, title, width=560, height=490)
         theme = app.theme
         self._selected: List[str] = []
 
@@ -379,6 +395,19 @@ class _LocalMultiImportModal(BaseModal):
 
         _render_list()
 
+        delete_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            box,
+            text="Destruir (eliminar) los originales tras cifrar correctamente",
+            variable=delete_var,
+            text_color=theme.on_surface,
+            fg_color=theme.danger_bg,
+            hover_color=theme.danger_hover,
+            checkmark_color="#FFFFFF",
+            border_color=theme.border_color,
+            font=font_body(12),
+        ).pack(anchor="w", pady=(0, 10))
+
         btn_row = ctk.CTkFrame(box, fg_color="transparent")
         btn_row.pack(side="bottom", fill="x")
 
@@ -417,7 +446,7 @@ class _LocalMultiImportModal(BaseModal):
                 seen_names.add(p.name)
                 valid.append(str(p))
             self.destroy()
-            on_submit(valid)
+            on_submit(valid, bool(delete_var.get()))
 
         make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
             side="right", padx=(8, 0)
@@ -761,10 +790,12 @@ class LocalTab(ctk.CTkFrame):
                 stored_path = str(data.get("path") or target_path)
                 self.app.store.add_recent_local_vault(stored_path)
                 self.app.local_session_id = str(data.get("session") or "")
+                self.app.local_verified_password = password
                 self.app.local_path = stored_path
                 self.app.local_parent = ""
                 self.app.local_crumbs = []
                 self.app.local_visible = False
+                self.app.local_search_query = ""
                 self._reload_entries()
 
                 rec_key = str(data.get("recovery") or "")
@@ -776,6 +807,12 @@ class LocalTab(ctk.CTkFrame):
                         title="Guarda tu clave de recuperación local",
                         subtitle="Esta clave pertenece solo a esta bóveda local. Sin contraseña ni clave no podrás recuperar sus archivos.",
                     )
+                else:
+                    try:
+                        vid = quick_unlock.local_vault_id(stored_path)
+                        self.app.after(200, lambda v=vid, pw=password: offer_hello_if_needed(self.app, v, pw))
+                    except Exception:
+                        pass
 
             self.app.run_on_ui(_done)
 
@@ -870,7 +907,7 @@ class LocalTab(ctk.CTkFrame):
                 anchor="w",
             ).pack(fill="x", pady=(2, 12))
 
-        # Botones Añadir archivo / Añadir varios archivos / Añadir carpeta
+        # Botones Añadir archivo / Añadir varios archivos / Añadir carpeta / Nueva carpeta
         add_row = ctk.CTkFrame(body, fg_color="transparent")
         add_row.pack(fill="x", pady=(0, 14))
         make_primary_button(
@@ -878,21 +915,28 @@ class LocalTab(ctk.CTkFrame):
             theme,
             text="Añadir archivo",
             command=lambda: self._open_import(is_folder=False),
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ).pack(side="left", fill="x", expand=True, padx=(0, 5))
         make_secondary_button(
             add_row,
             theme,
-            text="Añadir varios archivos",
+            text="Varios archivos",
             height=40,
             command=self._open_import_multiple,
-        ).pack(side="left", fill="x", expand=True, padx=6)
+        ).pack(side="left", fill="x", expand=True, padx=5)
         make_secondary_button(
             add_row,
             theme,
             text="Añadir carpeta",
             height=40,
             command=lambda: self._open_import(is_folder=True),
-        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        ).pack(side="left", fill="x", expand=True, padx=5)
+        make_secondary_button(
+            add_row,
+            theme,
+            text="+ Nueva carpeta",
+            height=40,
+            command=self._create_local_folder,
+        ).pack(side="left", fill="x", expand=True, padx=(5, 0))
 
         if not visible:
             HeroCard(
@@ -908,27 +952,91 @@ class LocalTab(ctk.CTkFrame):
             ).pack(fill="x")
             return
 
+        # Barra de búsqueda (busca en toda la bóveda local)
+        search_row = ctk.CTkFrame(body, fg_color="transparent")
+        search_row.pack(fill="x", pady=(0, 12))
+        search_var = ctk.StringVar(value=self.app.local_search_query)
+        search_entry = make_entry(
+            search_row,
+            theme,
+            placeholder="Buscar archivos o carpetas en la bóveda local…",
+            textvariable=search_var,
+        )
+        search_entry.pack(side="left", fill="x", expand=True)
+
+        self._local_list_holder = ctk.CTkFrame(body, fg_color="transparent")
+        self._local_list_holder.pack(fill="both", expand=True)
+
+        def _do_search(*_args) -> None:
+            q = search_var.get().strip()
+            self.app.local_search_query = q
+            if not q:
+                self._render_local_entries_list(self.app.local_entries, is_search=False)
+                return
+            sid = self.app.local_session_id
+            if not sid:
+                return
+
+            def _worker() -> None:
+                ok, data, _msg = backend.local_dispatch("search", {"sid": sid, "query": q})
+
+                def _ui() -> None:
+                    if self.app.local_search_query != q:
+                        return
+                    if ok:
+                        self._render_local_entries_list(list(data.get("entries") or []), is_search=True)
+
+                self.app.run_on_ui(_ui)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _clear_search() -> None:
+            search_var.set("")
+            _do_search()
+
+        search_entry.bind("<KeyRelease>", _do_search)
+        make_secondary_button(
+            search_row, theme, text="✕", width=36, height=38, command=_clear_search
+        ).pack(side="left", padx=(6, 0))
+
+        if self.app.local_search_query:
+            _do_search()
+        else:
+            self._render_local_entries_list(entries, is_search=False)
+
+    def _render_local_entries_list(self, entries: List[Dict[str, Any]], is_search: bool = False) -> None:
+        holder = getattr(self, "_local_list_holder", None)
+        if holder is None or not holder.winfo_exists():
+            return
+        for child in holder.winfo_children():
+            child.destroy()
+        theme = self.app.theme
+
         if not entries:
-            empty = make_card(body, theme, alt=True)
+            empty = make_card(holder, theme, alt=True)
             empty.pack(fill="x", pady=8)
             ctk.CTkLabel(
                 empty,
-                text="Esta carpeta de la bóveda está vacía",
+                text="Sin coincidencias" if is_search else "Esta carpeta de la bóveda está vacía",
                 text_color=theme.on_surface,
                 font=font_title(15, bold=True),
             ).pack(pady=(22, 4))
             ctk.CTkLabel(
                 empty,
-                text="Usa «Añadir archivo», «Añadir varios archivos» o «Añadir carpeta» para importar contenido cifrado (los originales no se borran).",
+                text=(
+                    "No se encontraron archivos ni carpetas que coincidan con tu búsqueda."
+                    if is_search
+                    else "Usa «Añadir archivo», «Añadir varios archivos» o «Añadir carpeta» para importar contenido cifrado."
+                ),
                 text_color=theme.on_surface_variant,
                 font=font_body(12),
             ).pack(pady=(0, 22))
             return
 
         for item in entries:
-            self._render_local_item(body, item)
+            self._render_local_item(holder, item, show_rel=is_search)
 
-    def _render_local_item(self, parent: ctk.CTkFrame, item: Dict[str, Any]) -> None:
+    def _render_local_item(self, parent: ctk.CTkFrame, item: Dict[str, Any], show_rel: bool = False) -> None:
         theme = self.app.theme
         is_dir = bool(item.get("dir"))
         card = make_card(parent, theme)
@@ -959,31 +1067,61 @@ class LocalTab(ctk.CTkFrame):
             anchor="w",
         )
         name_lbl.pack(fill="x")
+        meta_text = format_file_meta(int(item.get("size") or 0), float(item.get("mtime") or 0), is_dir=is_dir)
+        if show_rel and item.get("rel_path"):
+            meta_text = f"{meta_text} · {item['rel_path']}"
         sub_lbl = ctk.CTkLabel(
             info,
-            text="Carpeta" if is_dir else format_bytes(int(item.get("size") or 0)),
+            text=meta_text,
             text_color=theme.on_surface_variant,
             font=font_small(11),
             anchor="w",
         )
         sub_lbl.pack(fill="x")
 
+        make_danger_button(
+            row,
+            theme,
+            text="Borrar",
+            width=66,
+            height=30,
+            command=lambda it=item: self._confirm_delete_local(it),
+        ).pack(side="right", padx=(4, 0))
+
         make_secondary_button(
             row,
             theme,
-            text="Exportar copia",
-            width=120,
-            height=32,
+            text="Renombrar",
+            width=84,
+            height=30,
+            command=lambda it=item: self._rename_local_item(it),
+        ).pack(side="right", padx=(4, 0))
+
+        make_secondary_button(
+            row,
+            theme,
+            text="Mover",
+            width=64,
+            height=30,
+            command=lambda it=item: self._move_local_item(it),
+        ).pack(side="right", padx=(4, 0))
+
+        make_secondary_button(
+            row,
+            theme,
+            text="Exportar",
+            width=76,
+            height=30,
             command=lambda it=item: self._open_export(it),
-        ).pack(side="right", padx=(6, 0))
+        ).pack(side="right", padx=(4, 0))
 
         if is_dir:
             make_primary_button(
                 row,
                 theme,
                 text="Abrir ▸",
-                width=82,
-                height=32,
+                width=76,
+                height=30,
                 command=lambda it=item: self._enter_dir(it),
             ).pack(side="right")
 
@@ -1010,19 +1148,157 @@ class LocalTab(ctk.CTkFrame):
     def _lock_local(self) -> None:
         self.app.lock_local_vault()
 
+    def _create_local_folder(self) -> None:
+        sid = self.app.local_session_id
+        if not sid or self._busy_local:
+            return
+
+        def _submit(name: str) -> None:
+            def _worker() -> None:
+                ok, _data, msg = backend.local_dispatch(
+                    "mkdir", {"sid": sid, "parent": self.app.local_parent, "name": name}
+                )
+
+                def _done() -> None:
+                    if not ok:
+                        MessageModal(self.app, self.app.theme, "No se pudo crear la carpeta", msg, is_error=True)
+                    else:
+                        self._reload_entries()
+
+                self.app.run_on_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        TextPromptModal(
+            self.app,
+            self.app.theme,
+            title="Nueva carpeta",
+            message="Se creará dentro de la carpeta actual de la bóveda local.",
+            label="Nombre de la carpeta",
+            confirm_text="Crear",
+            on_submit=_submit,
+        )
+
+    def _rename_local_item(self, item: Dict[str, Any]) -> None:
+        sid = self.app.local_session_id
+        if not sid or self._busy_local:
+            return
+
+        def _submit(new_name: str) -> None:
+            def _worker() -> None:
+                ok, _data, msg = backend.local_dispatch(
+                    "rename", {"sid": sid, "entry": str(item["id"]), "new_name": new_name}
+                )
+
+                def _done() -> None:
+                    if not ok:
+                        MessageModal(self.app, self.app.theme, "No se pudo renombrar", msg, is_error=True)
+                    else:
+                        self._reload_entries()
+
+                self.app.run_on_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        TextPromptModal(
+            self.app,
+            self.app.theme,
+            title="Renombrar elemento",
+            message=f"Nuevo nombre para «{item['name']}»:",
+            label="Nombre",
+            initial=str(item["name"]),
+            confirm_text="Renombrar",
+            on_submit=_submit,
+        )
+
+    def _move_local_item(self, item: Dict[str, Any]) -> None:
+        sid = self.app.local_session_id
+        if not sid or self._busy_local:
+            return
+
+        def _worker_dirs() -> None:
+            ok, data, msg = backend.local_dispatch("list_dirs", {"sid": sid})
+
+            def _show_picker() -> None:
+                if not ok:
+                    MessageModal(self.app, self.app.theme, "Error", msg, is_error=True)
+                    return
+                dirs = list(data.get("dirs") or [])
+                excl = {str(item["id"])} if item.get("dir") else set()
+
+                def _do_move(target_parent: str) -> None:
+                    def _w() -> None:
+                        ok_m, _dm, msg_m = backend.local_dispatch(
+                            "move",
+                            {"sid": sid, "entry": str(item["id"]), "target_parent": target_parent},
+                        )
+
+                        def _done_m() -> None:
+                            if not ok_m:
+                                MessageModal(self.app, self.app.theme, "No se pudo mover", msg_m, is_error=True)
+                            else:
+                                self._reload_entries()
+
+                        self.app.run_on_ui(_done_m)
+
+                    threading.Thread(target=_w, daemon=True).start()
+
+                FolderPickerModal(
+                    self.app,
+                    self.app.theme,
+                    title="Mover elemento",
+                    subtitle=f"Elige la carpeta destino para «{item['name']}»:",
+                    dirs=dirs,
+                    exclude_ids=excl,
+                    on_select=_do_move,
+                )
+
+            self.app.run_on_ui(_show_picker)
+
+        threading.Thread(target=_worker_dirs, daemon=True).start()
+
+    def _confirm_delete_local(self, item: Dict[str, Any]) -> None:
+        sid = self.app.local_session_id
+        if not sid or self._busy_local:
+            return
+
+        def _do_delete() -> None:
+            def _worker() -> None:
+                ok, _data, msg = backend.local_dispatch("delete", {"sid": sid, "entry": str(item["id"])})
+
+                def _done() -> None:
+                    if not ok:
+                        MessageModal(self.app, self.app.theme, "No se pudo borrar", msg, is_error=True)
+                    else:
+                        self._reload_entries()
+
+                self.app.run_on_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        ConfirmModal(
+            self.app,
+            self.app.theme,
+            title="Borrar de la bóveda local",
+            message=f"Se eliminará «{item['name']}» de la bóveda local (y su contenido si es carpeta). Esta acción no se puede deshacer.",
+            confirm_text="Borrar",
+            danger=True,
+            on_confirm=_do_delete,
+        )
+
     def _open_import(self, is_folder: bool) -> None:
         _LocalImportModal(
             self.app,
             self.app,
             is_folder=is_folder,
-            on_submit=lambda src: self._start_local_op("import", source=src),
+            on_submit=lambda src, delete_src: self._start_local_op("import", source=src, delete_source=delete_src),
         )
 
     def _open_import_multiple(self) -> None:
         _LocalMultiImportModal(
             self.app,
             self.app,
-            on_submit=lambda srcs: self._start_local_op("import", sources=srcs),
+            on_submit=lambda srcs, delete_src: self._start_local_op("import", sources=srcs, delete_source=delete_src),
         )
 
     def _open_export(self, item: Dict[str, Any]) -> None:
@@ -1042,6 +1318,7 @@ class LocalTab(ctk.CTkFrame):
         entry: str = "",
         output: str = "",
         sources: Optional[List[str]] = None,
+        delete_source: bool = False,
     ) -> None:
         sid = self.app.local_session_id
         if not sid or self._busy_local:
@@ -1052,12 +1329,17 @@ class LocalTab(ctk.CTkFrame):
             set_prevent_sleep(True)
 
         title = "Importando y cifrando…" if kind == "import" else "Exportando copia descifrada…"
+        note = (
+            "Los archivos originales se eliminarán solo si el cifrado termina correctamente."
+            if (kind == "import" and delete_source)
+            else "Los archivos originales no se borran."
+        )
         self._progress_modal = ProgressModal(
             self.app,
             self.app.theme,
             title=title,
             on_cancel=self._cancel_local_op,
-            note="Los archivos originales no se borran.",
+            note=note,
         )
 
         def _launch() -> None:
@@ -1068,6 +1350,7 @@ class LocalTab(ctk.CTkFrame):
                 "parent": self.app.local_parent,
                 "entry": entry,
                 "output": output,
+                "delete_source": bool(delete_source),
             }
             if sources:
                 payload["sources"] = sources

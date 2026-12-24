@@ -6,6 +6,7 @@
 param(
     [string]$PythonExe = "python",
     [switch]$SkipInstaller,
+    [switch]$KeepUnpacked,
     [string]$Iscc = "",
     [string]$CertPath = "",
     [string]$CertPass = "",
@@ -138,10 +139,19 @@ try {
     Pop-Location
 }
 
-$ExePath = Join-Path $DesktopDir "dist\Mixcoara\Mixcoara.exe"
+$BuildTempDir = Join-Path $DesktopDir "build\Mixcoara"
+if (Test-Path $BuildTempDir) {
+    Write-Host "Limpiando archivos temporales de compilación ($BuildTempDir)..."
+    Remove-Item -Path $BuildTempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+$BuildRootDir = Join-Path $DesktopDir "build"
+if ((Test-Path $BuildRootDir) -and -not (Get-ChildItem -Path $BuildRootDir -Force -ErrorAction SilentlyContinue)) {
+    Remove-Item -Path $BuildRootDir -Force -ErrorAction SilentlyContinue
+}
+
+$UnpackedDir = Join-Path $DesktopDir "dist\Mixcoara"
+$ExePath = Join-Path $UnpackedDir "Mixcoara.exe"
 Invoke-CodeSign -TargetPath $ExePath
-Write-Host ""
-Write-Host "Ejecutable listo: $ExePath"
 
 if (-not $SkipInstaller) {
     $IsccPath = Find-Iscc
@@ -152,8 +162,16 @@ if (-not $SkipInstaller) {
         if ($LASTEXITCODE -ne 0) { throw "ISCC.exe falló (código $LASTEXITCODE)." }
         $SetupPath = Join-Path $DesktopDir "dist\installer\Mixcoara-Setup-$AppVersion.exe"
         Invoke-CodeSign -TargetPath $SetupPath
+        if (-not $KeepUnpacked -and (Test-Path $UnpackedDir)) {
+            Write-Host "Eliminando carpeta desempaquetada ($UnpackedDir) ya incluida en el instalador..."
+            Remove-Item -Path $UnpackedDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host ""
         Write-Host "Instalador listo: $SetupPath"
     } else {
-        Write-Warning "No se encontró ISCC.exe (Inno Setup 6). Se omitió el instalador. Instala Inno Setup 6 o usa -SkipInstaller."
+        Write-Warning "No se encontró ISCC.exe (Inno Setup 6). Se conservó $UnpackedDir. Instala Inno Setup 6 o usa -SkipInstaller."
     }
+} else {
+    Write-Host ""
+    Write-Host "Ejecutable listo (sin instalador): $ExePath"
 }

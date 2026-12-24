@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -15,6 +16,18 @@ try:
     import mixcoara_reporte_ops as _rep
 except Exception:  # el reporte nunca debe impedir la operación
     _rep = None
+try:
+    import mixcoara_registro as _reg
+except Exception:
+    _reg = None
+try:
+    import mixcoara_fechas as _fechas
+except Exception:
+    _fechas = None
+try:
+    import mixcoara_reporte as _rep_boveda
+except Exception:
+    _rep_boveda = None
 
 try:
     from Cryptodome.Cipher import AES
@@ -103,9 +116,37 @@ def _atomic(path, data):
     try:
         with open(tmp, "xb") as f:
             f.write(data); f.flush(); os.fsync(f.fileno())
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            # En Windows, un archivo con atributo de solo lectura impide os.replace.
+            if path.exists():
+                try:
+                    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+            os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _eliminar_origen_seguro(path: Path) -> None:
+    """Elimina un archivo o carpeta origen (maneja atributos solo lectura en Windows)."""
+    def _onerror(func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            raise
+
+    if path.is_dir():
+        shutil.rmtree(path, onerror=_onerror)
+    elif path.exists():
+        try:
+            path.unlink()
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            path.unlink()
 
 def _json(data): return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
 
@@ -273,9 +314,188 @@ def _session(sid):
     if not s: raise VaultError("Bóveda bloqueada. Ábrela nuevamente.")
     return s
 
+def _enrich_entry(s, n, include_rel=False, mapping=None):
+    out = dict(n)
+    mtime = out.get("mtime")
+    if not mtime or mtime <= 0:
+        if not out.get("dir"):
+            try:
+                blob = s["path"] / "d" / (out["id"] + ".gcm")
+                if blob.is_file():
+                    mtime = float(blob.stat().st_mtime)
+            except OSError:
+                mtime = 0.0
+        else:
+            mtime = 0.0
+    out["mtime"] = float(mtime or 0.0)
+    if include_rel and mapping is not None:
+        parts = [str(out["name"])]
+        p = out.get("parent") or ""
+        seen = {out["id"]}
+        while p and p in mapping and p not in seen:
+            seen.add(p)
+            parts.append(str(mapping[p]["name"]))
+            p = mapping[p].get("parent") or ""
+        out["rel_path"] = "/".join(reversed(parts))
+    return out
+
+
 def list_entries(sid, parent=""):
     s = _session(sid)
-    return {"entries": sorted([n for n in s["nodes"] if n["parent"] == parent], key=lambda n: (not n["dir"], n["name"].casefold()))}
+    raw = sorted([n for n in s["nodes"] if n["parent"] == parent], key=lambda n: (not n["dir"], n["name"].casefold()))
+    return {"entries": [_enrich_entry(s, n) for n in raw]}
+
+
+def search_entries(sid, query=""):
+    s = _session(sid)
+    q = (query or "").strip().casefold()
+    if not q:
+        return list_entries(sid, "")
+    mapping = {n["id"]: n for n in s["nodes"]}
+    matches = [n for n in s["nodes"] if q in str(n.get("name", "")).casefold()]
+    matches.sort(key=lambda n: (not n["dir"], n["name"].casefold()))
+    return {"entries": [_enrich_entry(s, n, include_rel=True, mapping=mapping) for n in matches]}
+
+
+def export_report(sid):
+    s = _session(sid)
+    if _rep_boveda is None:
+        raise VaultError("El módulo de reportes no está disponible.")
+    salida = _rep_boveda.volcar_reporte_local(s["nodes"], s["path"], s["vid"], formato="arbol")
+    if _reg is not None:
+        _reg.info("local_reporte_ok", boveda=str(s["path"]), archivo=str(salida), entradas=len(s["nodes"]))
+    return {"export_path": str(salida), "entries": len(s["nodes"])}
+
+
+def _check_not_busy(s):
+    if s["busy"]:
+        raise VaultError("Espera a que termine la operación actual antes de modificar la bóveda.")
+
+
+def list_dirs(sid):
+    s = _session(sid)
+    mapping = {n["id"]: n for n in s["nodes"] if n.get("dir")}
+    dirs = [{"id": "", "path": "Raíz"}]
+    for n in mapping.values():
+        parts = [str(n["name"])]
+        p = n.get("parent") or ""
+        seen = {n["id"]}
+        while p and p in mapping and p not in seen:
+            seen.add(p)
+            parts.append(str(mapping[p]["name"]))
+            p = mapping[p].get("parent") or ""
+        dirs.append({"id": n["id"], "path": "Raíz / " + " / ".join(reversed(parts))})
+    dirs[1:] = sorted(dirs[1:], key=lambda d: d["path"].casefold())
+    return {"dirs": dirs}
+
+
+def mkdir(sid, parent="", name=""):
+    s = _session(sid)
+    _check_not_busy(s)
+    clean = _safe((name or "").strip())
+    if parent and not any(n["id"] == parent and n["dir"] for n in s["nodes"]):
+        raise VaultError("Carpeta padre no válida.")
+    if any(n["parent"] == parent and n["name"] == clean for n in s["nodes"]):
+        raise VaultError(f"Ya existe un elemento llamado «{clean}» en esta carpeta.")
+    nodes = copy.deepcopy(s["nodes"])
+    ident = _id()
+    nodes.append({"id": ident, "parent": parent, "name": clean, "dir": True, "size": 0, "mtime": time.time()})
+    _save(s, nodes)
+    s["nodes"] = nodes
+    if _reg is not None:
+        _reg.info("local_mkdir_ok", nombre=clean, padre=parent, id=ident)
+    return {"id": ident, "name": clean}
+
+
+def rename_entry(sid, entry="", new_name=""):
+    s = _session(sid)
+    _check_not_busy(s)
+    clean = _safe((new_name or "").strip())
+    nodes = copy.deepcopy(s["nodes"])
+    target = next((n for n in nodes if n["id"] == entry), None)
+    if target is None:
+        raise VaultError("Elemento no encontrado.")
+    if target["name"] == clean:
+        return {"id": entry, "name": clean}
+    if any(n["parent"] == target["parent"] and n["name"] == clean and n["id"] != entry for n in nodes):
+        raise VaultError(f"Ya existe un elemento llamado «{clean}» en esta carpeta.")
+    old_name = target["name"]
+    target["name"] = clean
+    _save(s, nodes)
+    s["nodes"] = nodes
+    if _reg is not None:
+        _reg.info("local_rename_ok", id=entry, anterior=old_name, nuevo=clean)
+    return {"id": entry, "name": clean}
+
+
+def move_entries(sid, entry="", entries=None, target_parent=""):
+    s = _session(sid)
+    _check_not_busy(s)
+    ids = list(entries) if entries else ([entry] if entry else [])
+    if not ids:
+        raise VaultError("Selecciona al menos un elemento para mover.")
+    nodes = copy.deepcopy(s["nodes"])
+    mapping = {n["id"]: n for n in nodes}
+    if target_parent and (target_parent not in mapping or not mapping[target_parent]["dir"]):
+        raise VaultError("Carpeta de destino no válida.")
+
+    def _is_descendant(candidate_id, ancestor_id):
+        cur = candidate_id
+        seen = set()
+        while cur and cur in mapping and cur not in seen:
+            if cur == ancestor_id:
+                return True
+            seen.add(cur)
+            cur = mapping[cur].get("parent") or ""
+        return False
+
+    moved = 0
+    for eid in ids:
+        node = mapping.get(eid)
+        if node is None:
+            raise VaultError("Elemento no encontrado.")
+        if node["parent"] == target_parent:
+            continue
+        if node["dir"] and (target_parent == eid or _is_descendant(target_parent, eid)):
+            raise VaultError(f"No puedes mover «{node['name']}» dentro de sí misma.")
+        if any(n["parent"] == target_parent and n["name"] == node["name"] and n["id"] != eid for n in nodes):
+            raise VaultError(f"Ya existe un elemento llamado «{node['name']}» en la carpeta de destino.")
+        node["parent"] = target_parent
+        moved += 1
+    if moved > 0:
+        _save(s, nodes)
+        s["nodes"] = nodes
+        if _reg is not None:
+            _reg.info("local_move_ok", cantidad=moved, destino=target_parent or "raiz")
+    return {"moved": moved}
+
+
+def delete_entry(sid, entry=""):
+    s = _session(sid)
+    _check_not_busy(s)
+    nodes = copy.deepcopy(s["nodes"])
+    target = next((n for n in nodes if n["id"] == entry), None)
+    if target is None:
+        raise VaultError("Elemento no encontrado.")
+    to_remove = set()
+    def _collect(nid):
+        to_remove.add(nid)
+        for n in nodes:
+            if n["parent"] == nid and n["id"] not in to_remove:
+                _collect(n["id"])
+    _collect(entry)
+    remaining = [n for n in nodes if n["id"] not in to_remove]
+    removed_files = [n["id"] for n in nodes if n["id"] in to_remove and not n["dir"]]
+    _save(s, remaining)
+    s["nodes"] = remaining
+    for fid in removed_files:
+        try:
+            (s["path"] / "d" / (fid + ".gcm")).unlink(missing_ok=True)
+        except OSError:
+            pass
+    if _reg is not None:
+        _reg.info("local_delete_ok", nombre=target["name"], eliminados=len(to_remove))
+    return {"deleted": len(to_remove)}
 
 def close(sid):
     s = _session(sid)
@@ -327,7 +547,7 @@ def _rep_item(op, estado, origen="", destino="", ident="", tam=0, msg=""):
         try: r.item(estado, origen, destino, ident, tam, msg)
         except Exception: pass
 
-def _import(s, source, parent, op, sources=None):
+def _import(s, source, parent, op, sources=None, delete_source=False):
     raw_sources = list(sources) if sources else ([source] if source else [])
     if not raw_sources:
         raise VaultError("Selecciona al menos un archivo o carpeta para importar.")
@@ -352,7 +572,22 @@ def _import(s, source, parent, op, sources=None):
         if any(n["parent"] == parent_id and n["name"] == name for n in nodes):
             raise VaultError(f"Ya existe un elemento llamado «{name}». No se sobrescribe.")
         if not path.is_dir() and not path.is_file(): raise VaultError("Tipo de archivo no admitido.")
-        n={"id":ident,"parent":parent_id,"name":name,"dir":path.is_dir(),"size":0 if path.is_dir() else path.stat().st_size}
+        is_dir = path.is_dir()
+        mtime = 0.0
+        if not is_dir:
+            if _fechas is not None:
+                mtime = _fechas.obtener_fecha_archivo(path)
+            else:
+                try:
+                    mtime = float(path.stat().st_mtime)
+                except OSError:
+                    mtime = 0.0
+        else:
+            try:
+                mtime = float(path.stat().st_mtime)
+            except OSError:
+                mtime = 0.0
+        n={"id":ident,"parent":parent_id,"name":name,"dir":is_dir,"size":0 if is_dir else path.stat().st_size,"mtime":mtime}
         nodes.append(n)
         if n["dir"]:
             for child in sorted(path.iterdir()): scan(child, ident)
@@ -369,18 +604,47 @@ def _import(s, source, parent, op, sources=None):
             _check(op); op["current"]=n["name"]
             blob=vault/"d"/(n["id"]+".gcm")
             _crypt_file(s,path,blob,n["id"],op)
+            if _fechas is not None and n.get("mtime"):
+                _fechas.preservar_fechas(n["mtime"], blob)
             created.append(blob)
             if path.stat().st_size != n["size"]: raise VaultError("El origen cambió durante la importación.")
             op["files"]+=1
             _rep_item(op,"OK",str(path),n["name"],n["id"],n["size"])
         _check(op); op["phase"]="Guardando índice cifrado"
         _save(s,nodes); s["nodes"]=nodes
-        msg = (
-            f"Importación terminada ({len(planned)} archivos). Los originales se conservaron."
-            if len(planned) != 1
-            else "Importación terminada. Los originales se conservaron."
-        )
-        return {"message": msg, "files": len(planned)}
+        deleted_errors = []
+        if delete_source:
+            op["phase"] = "Eliminando originales"
+            for src_item in resolved_sources:
+                try:
+                    _eliminar_origen_seguro(src_item)
+                    if _reg is not None:
+                        _reg.info("local_origen_eliminado", origen=str(src_item))
+                except Exception as exc:
+                    deleted_errors.append(f"{src_item.name}: {exc}")
+                    if _reg is not None:
+                        _reg.aviso("local_origen_no_eliminado", origen=str(src_item), causa=str(exc))
+        if delete_source:
+            if deleted_errors:
+                msg = (
+                    f"Importación terminada ({len(planned)} archivos), pero no se pudieron eliminar "
+                    f"algunos originales: {'; '.join(deleted_errors[:3])}"
+                )
+            else:
+                msg = (
+                    f"Importación terminada ({len(planned)} archivos). Los originales fueron eliminados."
+                    if len(planned) != 1
+                    else "Importación terminada. El original fue eliminado."
+                )
+        else:
+            msg = (
+                f"Importación terminada ({len(planned)} archivos). Los originales se conservaron."
+                if len(planned) != 1
+                else "Importación terminada. Los originales se conservaron."
+            )
+        if _reg is not None:
+            _reg.info("local_import_ok", boveda=str(vault), archivos=len(planned), bytes=total, eliminar_origen=bool(delete_source))
+        return {"message": msg, "files": len(planned), "deleted": bool(delete_source and not deleted_errors)}
     except BaseException:
         for blob in created: blob.unlink(missing_ok=True)
         raise
@@ -433,16 +697,20 @@ def _export(s, ident, output, op):
                 if blob.is_symlink(): raise VaultError("Enlace no permitido en la bóveda.")
                 _crypt_file(s,blob,dest,n["id"],op,True)
                 if dest.stat().st_size != n["size"]: raise VaultError("Tamaño descifrado no válido.")
+                if _fechas is not None and n.get("mtime"):
+                    _fechas.preservar_fechas(float(n["mtime"]), dest)
                 op["files"]+=1
                 _rep_item(op,"OK",n["name"],str(target.parent/rel),n["id"],n["size"])
         _check(op)
         if target.exists(): raise VaultError("El destino ya existe; no se sobrescribe.")
         os.replace(work/root_name,target)
+        if _reg is not None:
+            _reg.info("local_export_ok", boveda=str(s["path"]), destino=str(target), archivos=op["files"])
         return {"message":"Copia descifrada exportada: "+str(target)}
     finally:
         if work.exists(): shutil.rmtree(work)
 
-def start(sid, kind, source="", parent="", entry="", output="", sources=None):
+def start(sid, kind, source="", parent="", entry="", output="", sources=None, delete_source=False):
     s=_session(sid)
     if kind not in ("import","export"): raise VaultError("Operación no válida.")
     if any(x["path"]==s["path"] and x["busy"] for x in _sessions.values()):
@@ -462,9 +730,11 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None):
     def run():
         err=""
         try:
-            op["result"]=_import(s,source,parent,op,sources=sources) if kind=="import" else _export(s,entry,output,op)
+            op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source)) if kind=="import" else _export(s,entry,output,op)
         except Exception as e:
             err=str(e) or type(e).__name__; op["error"]=err
+            if _reg is not None and not op["cancel"]:
+                _reg.error("local_operacion_fallo", exc=e, tipo=kind, boveda=str(s["path"]))
         finally:
             r=op.get("_rep")
             if r is not None:
@@ -490,12 +760,23 @@ def forget(oid):
     return {}
 
 def dispatch(action, payload="{}"):
+    args = {}
     try:
         args=json.loads(payload)
         with _guard:
-            funcs={"create":create,"open":open_vault,"recover":recover,"list":list_entries,"close":close,"start":start,"poll":poll,"cancel":cancel,"forget":forget}
+            funcs={
+                "create":create,"open":open_vault,"recover":recover,"list":list_entries,
+                "search":search_entries,"report":export_report,"list_dirs":list_dirs,
+                "mkdir":mkdir,"rename":rename_entry,"move":move_entries,"delete":delete_entry,
+                "close":close,"start":start,"poll":poll,"cancel":cancel,"forget":forget
+            }
             if action not in funcs: raise VaultError("Acción no válida.")
             data=funcs[action](**args)
+        if _reg is not None and action in ("create", "open", "recover", "close"):
+            _reg.info("local_vault_" + action + "_ok", ruta=args.get("path", ""), sid=data.get("session", args.get("sid", "")))
         return json.dumps({"ok":True,"data":data},ensure_ascii=False)
     except Exception as e:
+        if _reg is not None:
+            safe_ctx = {k: v for k, v in args.items() if k not in ("password", "new_password", "recovery")}
+            _reg.error("local_vault_error", exc=e, accion=action, archivo_error=getattr(e, "filename", ""), **safe_ctx)
         return json.dumps({"ok":False,"message":str(e) or type(e).__name__},ensure_ascii=False)

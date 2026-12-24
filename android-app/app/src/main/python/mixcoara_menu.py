@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import mixcoara_fechas as fechas
 import mixcoara_nube as mn
 import mixcoara_registro as reg
 from mixcoara_nube import (BarraConsola, ClienteWebDAV, ErrorBoveda, ErrorRed,
@@ -51,6 +52,9 @@ class ClienteWebDAVRobusto(ClienteWebDAV):
 
     def listar_detalle(self, rel):
         return self._con_reintentos(super().listar_detalle, rel)
+
+    def listar_detalle_con_fecha(self, rel):
+        return self._con_reintentos(super().listar_detalle_con_fecha, rel)
 
     def existe(self, rel):
         return self._con_reintentos(super().existe, rel)
@@ -138,15 +142,18 @@ class Entrada:
     uuid: str        # identificador del nodo en la nube
     tamano: int      # bytes del archivo ya descifrado (0 en carpetas)
     padre: str       # uuid de la carpeta que lo contiene
+    mtime: float = 0.0  # timestamp Unix (fecha más antigua o modificación WebDAV)
 
 
 def listar_carpeta(dav: ClienteWebDAV, llaves: Llaves,
                    uuid_dir: str) -> Tuple[List[Entrada], List[Tuple[str, str]]]:
     """Devuelve (entradas ordenadas: carpetas primero, errores)."""
-    nombres = [n for n, es_dir, _ in dav.listar_detalle(f"d/{uuid_dir}")
+    items_dir = dav.listar_detalle_con_fecha(f"d/{uuid_dir}")
+    nombres = [(n, m) for n, es_dir, _, m in items_dir
                if n != "dir.c9r" and not es_dir and n.endswith(".c9r")]
 
-    def _una(nombre_cif: str):
+    def _una(item: Tuple[str, float]):
+        nombre_cif, ref_mtime = item
         datos = dav.get_bytes(f"d/{uuid_dir}/{nombre_cif}")
         if datos is None:
             return None, (nombre_cif, "no se pudo bajar el .c9r")
@@ -159,12 +166,21 @@ def listar_carpeta(dav: ClienteWebDAV, llaves: Llaves,
         if not mn._nombre_seguro(nombre):
             return None, (nombre_cif, "nombre con caracteres peligrosos")
         tam = None
-        for n, d, t in dav.listar_detalle(f"d/{uuid_hijo}"):
-            if (n == f"{uuid_hijo}.bin" or n.endswith(".part")) and not d:
+        tiene_meta = False
+        dav_mtime = ref_mtime
+        for n, d, t, m in dav.listar_detalle_con_fecha(f"d/{uuid_hijo}"):
+            if not d and n == "meta.gcm":
+                tiene_meta = True
+            elif (n == f"{uuid_hijo}.bin" or n.endswith(".part")) and not d:
                 tam = (tam or 0) + max(0, t - SOBRECARGA_GCM)
+                if m > 0:
+                    dav_mtime = m if dav_mtime <= 0 else min(dav_mtime, m)
         if tam is not None:
-            return Entrada(nombre, False, uuid_hijo, tam, uuid_dir), None
-        return Entrada(nombre, True, uuid_hijo, 0, uuid_dir), None
+            mtime = mn.leer_meta_archivo(dav, llaves, uuid_hijo) if tiene_meta else 0.0
+            if mtime <= 0:
+                mtime = dav_mtime
+            return Entrada(nombre, False, uuid_hijo, tam, uuid_dir, mtime), None
+        return Entrada(nombre, True, uuid_hijo, 0, uuid_dir, dav_mtime), None
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         resultados = list(pool.map(_una, nombres))
@@ -286,6 +302,9 @@ def descargar_entradas(dav: ClienteWebDAV, llaves: Llaves, entradas: List[Entrad
                     res["errores"].append((str(rel), causa))
                     reg.error("descarga_archivo_fallo", archivo=rel, id=uuid_h, causa=causa)
                 else:
+                    mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
+                    if mtime_meta > 0:
+                        fechas.preservar_fechas(mtime_meta, destino / rel)
                     res["archivos"] += 1
                     reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
             elif not dav.get_a_archivo(f"d/{uuid_h}/{uuid_h}.bin", tmp, prog):
@@ -295,6 +314,9 @@ def descargar_entradas(dav: ClienteWebDAV, llaves: Llaves, entradas: List[Entrad
             else:
                 prog.poner("descifrando", rel.name)
                 if mn.descifrar_contenido(tmp, llaves.gcm, destino / rel, uuid_h):
+                    mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
+                    if mtime_meta > 0:
+                        fechas.preservar_fechas(mtime_meta, destino / rel)
                     res["archivos"] += 1
                     reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
                 else:
@@ -339,6 +361,96 @@ def borrar_entrada(dav: ClienteWebDAV, llaves: Llaves, entrada: Entrada) -> Opti
     if not dav.borrar(f"d/{entrada.padre}/{cif}"):
         return "el contenido se borró, pero no la referencia en la nube"
     return None
+
+
+def crear_carpeta(dav: ClienteWebDAV, llaves: Llaves, uuid_padre: str, nombre: str) -> str:
+    """Crea una carpeta vacía dentro de uuid_padre y devuelve su UUID."""
+    clean = (nombre or "").strip()
+    if not mn._nombre_seguro(clean):
+        raise ErrorBoveda("Nombre de carpeta no válido.")
+    cif = mn.cifrar_nombre(clean, llaves.siv, uuid_padre)
+    if dav.existe(f"d/{uuid_padre}/{cif}"):
+        raise ErrorBoveda(f"Ya existe un elemento llamado «{clean}» en esta carpeta.")
+    hijo = str(uuid.uuid4())
+    marca = (hijo + "\n").encode()
+    if not (dav.mkcol(f"d/{hijo}") and dav.put_bytes(f"d/{hijo}/dir.c9r", marca)
+            and dav.put_bytes(f"d/{uuid_padre}/{cif}", marca)):
+        dav.borrar(f"d/{hijo}")
+        raise ErrorBoveda("No se pudo crear la carpeta en la nube.")
+    reg.info("webdav_mkdir_ok", nombre=clean, padre=uuid_padre, id=hijo)
+    return hijo
+
+
+def renombrar_entrada(dav: ClienteWebDAV, llaves: Llaves, entrada: Entrada, nuevo_nombre: str) -> None:
+    """Renombra un archivo o carpeta sin re-subir su contenido."""
+    clean = (nuevo_nombre or "").strip()
+    if not mn._nombre_seguro(clean):
+        raise ErrorBoveda("Nombre no válido.")
+    if clean == entrada.nombre:
+        return
+    viejo_cif = mn.cifrar_nombre(entrada.nombre, llaves.siv, entrada.padre)
+    nuevo_cif = mn.cifrar_nombre(clean, llaves.siv, entrada.padre)
+    if dav.existe(f"d/{entrada.padre}/{nuevo_cif}"):
+        raise ErrorBoveda(f"Ya existe un elemento llamado «{clean}» en esta carpeta.")
+    if not dav.put_bytes(f"d/{entrada.padre}/{nuevo_cif}", (entrada.uuid + "\n").encode()):
+        raise ErrorBoveda("No se pudo registrar el nuevo nombre en la nube.")
+    if not dav.borrar(f"d/{entrada.padre}/{viejo_cif}"):
+        # Limpiar la referencia nueva para no duplicar si no se pudo borrar la vieja
+        dav.borrar(f"d/{entrada.padre}/{nuevo_cif}")
+        raise ErrorBoveda("No se pudo eliminar la referencia anterior en la nube.")
+    reg.info("webdav_rename_ok", id=entrada.uuid, anterior=entrada.nombre, nuevo=clean)
+
+
+def _es_descendiente_nube(dav: ClienteWebDAV, llaves: Llaves, uuid_carpeta: str, candidato: str) -> bool:
+    if uuid_carpeta == candidato:
+        return True
+    hijos, _ = listar_carpeta(dav, llaves, uuid_carpeta)
+    for h in hijos:
+        if h.es_dir:
+            if h.uuid == candidato or _es_descendiente_nube(dav, llaves, h.uuid, candidato):
+                return True
+    return False
+
+
+def mover_entrada(dav: ClienteWebDAV, llaves: Llaves, entrada: Entrada, destino_uuid: str) -> Optional[str]:
+    """Mueve un archivo o carpeta a destino_uuid sin re-subir el contenido. Devuelve None o error."""
+    if destino_uuid == entrada.padre:
+        return None
+    if entrada.es_dir and _es_descendiente_nube(dav, llaves, entrada.uuid, destino_uuid):
+        return f"No puedes mover «{entrada.nombre}» dentro de sí misma."
+    try:
+        viejo_cif = mn.cifrar_nombre(entrada.nombre, llaves.siv, entrada.padre)
+        nuevo_cif = mn.cifrar_nombre(entrada.nombre, llaves.siv, destino_uuid)
+    except ErrorBoveda as ex:
+        return str(ex)
+    if dav.existe(f"d/{destino_uuid}/{nuevo_cif}"):
+        return f"Ya existe un elemento llamado «{entrada.nombre}» en la carpeta de destino."
+    if not dav.put_bytes(f"d/{destino_uuid}/{nuevo_cif}", (entrada.uuid + "\n").encode()):
+        return "No se pudo crear la referencia en la carpeta de destino."
+    if not dav.borrar(f"d/{entrada.padre}/{viejo_cif}"):
+        dav.borrar(f"d/{destino_uuid}/{nuevo_cif}")
+        return "No se pudo quitar la referencia de la carpeta original."
+    reg.info("webdav_move_ok", id=entrada.uuid, nombre=entrada.nombre, destino=destino_uuid)
+    return None
+
+
+def listar_todas_carpetas(dav: ClienteWebDAV, llaves: Llaves) -> List[Dict[str, str]]:
+    """Devuelve todas las carpetas de la bóveda WebDAV: [{'id': uuid, 'path': 'Raíz / ...'}]."""
+    resultado: List[Dict[str, str]] = [{"id": llaves.root_uuid, "path": "Raíz"}]
+
+    def _rec(uuid_dir: str, prefijo: str, prof: int = 32) -> None:
+        if prof <= 0:
+            return
+        hijos, _ = listar_carpeta(dav, llaves, uuid_dir)
+        for h in hijos:
+            if h.es_dir:
+                ruta = f"{prefijo} / {h.nombre}"
+                resultado.append({"id": h.uuid, "path": ruta})
+                _rec(h.uuid, ruta, prof - 1)
+
+    _rec(llaves.root_uuid, "Raíz")
+    resultado[1:] = sorted(resultado[1:], key=lambda d: d["path"].casefold())
+    return resultado
 
 
 # ===========================================================================

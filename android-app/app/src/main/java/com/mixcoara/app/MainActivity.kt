@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -65,6 +66,7 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.UploadFile
@@ -665,6 +667,10 @@ private fun MixcoaraApp(activity: FragmentActivity, viewModel: MixcoaraViewModel
                                 onUploadPickedFolder = viewModel::uploadPickedFolder,
                                 onDownloadSelected = { viewModel.downloadSelected() },
                                 onDeleteSelected = { viewModel.deleteSelected() },
+                                onCreateFolder = { viewModel.createFolder(it) },
+                                onRenameSelected = { viewModel.renameSelected(it) },
+                                onRequestMoveFolders = { cb -> viewModel.loadFoldersForMove(cb) },
+                                onMoveSelected = { viewModel.moveSelected(it) },
                                 onDownloadAll = { viewModel.downloadAll() },
                             )
             }
@@ -741,12 +747,16 @@ private fun VaultExplorerScreen(
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
     onShowContent: () -> Unit,
-    onUploadFile: (path: String, verify: Boolean) -> Unit,
-    onUploadPickedFile: (uri: Uri, verify: Boolean) -> Unit,
-    onUploadFolder: (path: String, verify: Boolean) -> Unit,
-    onUploadPickedFolder: (uri: Uri, verify: Boolean) -> Unit,
+    onUploadFile: (path: String, verify: Boolean, deleteSource: Boolean) -> Unit,
+    onUploadPickedFile: (uri: Uri, verify: Boolean, deleteSource: Boolean) -> Unit,
+    onUploadFolder: (path: String, verify: Boolean, deleteSource: Boolean) -> Unit,
+    onUploadPickedFolder: (uri: Uri, verify: Boolean, deleteSource: Boolean) -> Unit,
     onDownloadSelected: () -> Unit,
     onDeleteSelected: () -> Unit,
+    onCreateFolder: (String) -> Unit,
+    onRenameSelected: (String) -> Unit,
+    onRequestMoveFolders: ((List<Pair<String, String>>) -> Unit) -> Unit,
+    onMoveSelected: (String) -> Unit,
     onDownloadAll: () -> Unit,
 ) {
     // Botón atrás dentro del explorador WebDAV. Si hay transferencia en curso no hace nada.
@@ -759,8 +769,17 @@ private fun VaultExplorerScreen(
     var showUploadFileDialog by remember { mutableStateOf(false) }
     var showUploadFolderDialog by remember { mutableStateOf(false) }
     var pendingUploadFileVerify by remember { mutableStateOf(false) }
+    var pendingUploadFileDelete by remember { mutableStateOf(false) }
     var pendingUploadFolderVerify by remember { mutableStateOf(false) }
+    var pendingUploadFolderDelete by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameText by remember { mutableStateOf("") }
+    var showMoveDialog by remember { mutableStateOf(false) }
+    var moveDirs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var searchQuery by rememberSaveable(state.breadcrumbs) { mutableStateOf("") }
 
     val filePicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -771,7 +790,7 @@ private fun VaultExplorerScreen(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION,
                     )
                 }
-                onUploadPickedFile(it, pendingUploadFileVerify)
+                onUploadPickedFile(it, pendingUploadFileVerify, pendingUploadFileDelete)
             } ?: run {
                 Toast.makeText(context, "Selección de archivo cancelada.", Toast.LENGTH_SHORT).show()
             }
@@ -787,7 +806,7 @@ private fun VaultExplorerScreen(
                     )
                 }
                 showUploadFolderDialog = false
-                onUploadPickedFolder(it, pendingUploadFolderVerify)
+                onUploadPickedFolder(it, pendingUploadFolderVerify, pendingUploadFolderDelete)
             } ?: run {
                 Toast.makeText(context, "Selección de carpeta cancelada.", Toast.LENGTH_SHORT).show()
             }
@@ -796,14 +815,15 @@ private fun VaultExplorerScreen(
     if (showUploadFileDialog) {
         UploadFileDialog(
             onDismiss = { showUploadFileDialog = false },
-            onSelectWithPicker = { verify ->
+            onSelectWithPicker = { verify, deleteSource ->
                 showUploadFileDialog = false
                 pendingUploadFileVerify = verify
+                pendingUploadFileDelete = deleteSource
                 filePicker.launch(arrayOf("*/*"))
             },
-            onSubmitPath = { path, verify ->
+            onSubmitPath = { path, verify, deleteSource ->
                 showUploadFileDialog = false
-                onUploadFile(path, verify)
+                onUploadFile(path, verify, deleteSource)
             },
         )
     }
@@ -811,14 +831,89 @@ private fun VaultExplorerScreen(
     if (showUploadFolderDialog) {
         UploadFolderDialog(
             onDismiss = { showUploadFolderDialog = false },
-            onSelectWithPicker = { verify ->
+            onSelectWithPicker = { verify, deleteSource ->
                 pendingUploadFolderVerify = verify
+                pendingUploadFolderDelete = deleteSource
                 folderPicker.launch(null)
             },
-            onSubmit = { path, verify ->
+            onSubmit = { path, verify, deleteSource ->
                 showUploadFolderDialog = false
-                onUploadFolder(path, verify)
+                onUploadFolder(path, verify, deleteSource)
             },
+        )
+    }
+
+    if (showNewFolderDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialog = false; newFolderName = "" },
+            title = { Text("Nueva carpeta en la nube") },
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    label = { Text("Nombre de la carpeta") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(enabled = newFolderName.isNotBlank(), onClick = {
+                    val n = newFolderName.trim()
+                    showNewFolderDialog = false
+                    newFolderName = ""
+                    onCreateFolder(n)
+                }) { Text("Crear") }
+            },
+            dismissButton = { TextButton(onClick = { showNewFolderDialog = false; newFolderName = "" }) { Text("Cancelar") } },
+        )
+    }
+
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false; renameText = "" },
+            title = { Text("Renombrar elemento") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("Nuevo nombre") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(enabled = renameText.isNotBlank(), onClick = {
+                    val n = renameText.trim()
+                    showRenameDialog = false
+                    renameText = ""
+                    onRenameSelected(n)
+                }) { Text("Renombrar") }
+            },
+            dismissButton = { TextButton(onClick = { showRenameDialog = false; renameText = "" }) { Text("Cancelar") } },
+        )
+    }
+
+    if (showMoveDialog) {
+        val selectedDirIds = state.entries.filter { it.isDirectory && state.selectedEntryIds.contains(it.id) }.map { it.id }.toSet()
+        val filteredDirs = moveDirs.filter { it.first !in selectedDirIds }
+        AlertDialog(
+            onDismissRequest = { showMoveDialog = false },
+            title = { Text("Mover ${state.selectedEntryIds.size} elemento(s)") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(filteredDirs, key = { it.first }) { (dirId, dirPath) ->
+                        OutlinedButton(
+                            onClick = {
+                                showMoveDialog = false
+                                onMoveSelected(dirId)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(dirPath, modifier = Modifier.fillMaxWidth()) }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { showMoveDialog = false }) { Text("Cancelar") } },
         )
     }
 
@@ -887,6 +982,16 @@ private fun VaultExplorerScreen(
                     Text("Subir carpeta")
                 }
             }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = { newFolderName = ""; showNewFolderDialog = true },
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Nueva carpeta")
+            }
         }
 
         if (state.vaultContentVisible && state.selectedEntryIds.isNotEmpty()) {
@@ -897,27 +1002,49 @@ private fun VaultExplorerScreen(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         ),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "${state.selectedEntryIds.size} seleccionados",
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(onClick = onClearSelection) {
-                            Icon(Icons.Rounded.Clear, contentDescription = "Limpiar selección")
-                        }
-                        IconButton(onClick = onSelectAll) {
-                            Icon(Icons.Rounded.SelectAll, contentDescription = "Seleccionar todo")
-                        }
-                        IconButton(onClick = { showDeleteDialog = true }) {
-                            Icon(Icons.Rounded.Delete, contentDescription = "Borrar selección")
+                    Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${state.selectedEntryIds.size} seleccionados",
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = onClearSelection) {
+                                Icon(Icons.Rounded.Clear, contentDescription = "Limpiar selección")
+                            }
+                            IconButton(onClick = onSelectAll) {
+                                Icon(Icons.Rounded.SelectAll, contentDescription = "Seleccionar todo")
+                            }
+                            if (state.selectedEntryIds.size == 1) {
+                                IconButton(onClick = {
+                                    val single = state.entries.firstOrNull { it.id in state.selectedEntryIds }
+                                    if (single != null) {
+                                        renameText = single.name
+                                        showRenameDialog = true
+                                    }
+                                }) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = "Renombrar")
+                                }
+                            }
+                            IconButton(onClick = {
+                                onRequestMoveFolders { dirs ->
+                                    moveDirs = dirs
+                                    showMoveDialog = true
+                                }
+                            }) {
+                                Icon(Icons.Rounded.Folder, contentDescription = "Mover selección")
+                            }
+                            IconButton(onClick = { showDeleteDialog = true }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Borrar selección")
+                            }
                         }
                         Button(
                             onClick = onDownloadSelected,
+                            modifier = Modifier.fillMaxWidth(),
                             colors =
                                 ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.secondary,
@@ -926,7 +1053,7 @@ private fun VaultExplorerScreen(
                         ) {
                             Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Descargar")
+                            Text("Descargar selección")
                         }
                     }
                 }
@@ -971,7 +1098,32 @@ private fun VaultExplorerScreen(
             }
         }
 
-        if (state.vaultContentVisible && !state.busy && state.entries.isEmpty()) {
+        val trimmedQuery = searchQuery.trim()
+        val filteredEntries =
+            if (trimmedQuery.isEmpty()) state.entries
+            else state.entries.filter { it.name.contains(trimmedQuery, ignoreCase = true) }
+
+        if (state.vaultContentVisible) {
+            item {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Buscar en esta carpeta…") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Rounded.Clear, contentDescription = "Limpiar búsqueda")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        if (state.vaultContentVisible && !state.busy && filteredEntries.isEmpty()) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -983,9 +1135,10 @@ private fun VaultExplorerScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         MixcoaraMark(56)
-                        Text("Carpeta vacía", fontWeight = FontWeight.Bold)
+                        Text(if (trimmedQuery.isNotEmpty()) "Sin coincidencias" else "Carpeta vacía", fontWeight = FontWeight.Bold)
                         Text(
-                            "Sube archivos o carpetas usando los botones superiores.",
+                            if (trimmedQuery.isNotEmpty()) "No se encontraron archivos ni carpetas con ese nombre."
+                            else "Sube archivos o carpetas usando los botones superiores.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                         )
@@ -994,7 +1147,7 @@ private fun VaultExplorerScreen(
             }
         }
 
-        items(if (state.vaultContentVisible) state.entries else emptyList(), key = { it.id }) { entry ->
+        items(if (state.vaultContentVisible) filteredEntries else emptyList(), key = { it.id }) { entry ->
             val isSelected = state.selectedEntryIds.contains(entry.id)
             VaultEntryCard(
                 entry = entry,
@@ -1080,7 +1233,7 @@ private fun VaultEntryCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (entry.isDirectory) "Carpeta" else formatBytes(entry.size),
+                    formatFileMeta(entry.size, entry.mtime, entry.isDirectory),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1366,18 +1519,19 @@ private fun TransferSummaryDialog(
 @Composable
 private fun UploadFileDialog(
     onDismiss: () -> Unit,
-    onSelectWithPicker: (verify: Boolean) -> Unit,
-    onSubmitPath: (path: String, verify: Boolean) -> Unit,
+    onSelectWithPicker: (verify: Boolean, deleteSource: Boolean) -> Unit,
+    onSubmitPath: (path: String, verify: Boolean, deleteSource: Boolean) -> Unit,
 ) {
     var manualPath by rememberSaveable { mutableStateOf("") }
     var verify by rememberSaveable { mutableStateOf(false) }
+    var deleteSource by rememberSaveable { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Subir archivo a la bóveda", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = { onSelectWithPicker(verify) }, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { onSelectWithPicker(verify, deleteSource) }, modifier = Modifier.fillMaxWidth()) {
 
                     Text("Elegir con selector de Android")
                 }
@@ -1392,11 +1546,15 @@ private fun UploadFileDialog(
                     Checkbox(checked = verify, onCheckedChange = { verify = it })
                     Text("Validar por separado (descargar y verificar GCM)", style = MaterialTheme.typography.bodySmall)
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = deleteSource, onCheckedChange = { deleteSource = it })
+                    Text("Destruir (eliminar) el original tras subir correctamente", style = MaterialTheme.typography.bodySmall)
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onSubmitPath(manualPath.trim(), verify) },
+                onClick = { onSubmitPath(manualPath.trim(), verify, deleteSource) },
                 enabled = manualPath.isNotBlank(),
             ) {
                 Text("Subir ruta directa")
@@ -1411,11 +1569,12 @@ private fun UploadFileDialog(
 @Composable
 private fun UploadFolderDialog(
     onDismiss: () -> Unit,
-    onSelectWithPicker: (verify: Boolean) -> Unit,
-    onSubmit: (path: String, verify: Boolean) -> Unit,
+    onSelectWithPicker: (verify: Boolean, deleteSource: Boolean) -> Unit,
+    onSubmit: (path: String, verify: Boolean, deleteSource: Boolean) -> Unit,
 ) {
     var path by rememberSaveable { mutableStateOf("/storage/emulated/0/Download/") }
     var verify by rememberSaveable { mutableStateOf(false) }
+    var deleteSource by rememberSaveable { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1437,14 +1596,18 @@ private fun UploadFolderDialog(
                     Checkbox(checked = verify, onCheckedChange = { verify = it })
                     Text("Validar por separado después de subir", style = MaterialTheme.typography.bodySmall)
                 }
-                OutlinedButton(onClick = { onSelectWithPicker(verify) }, modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = deleteSource, onCheckedChange = { deleteSource = it })
+                    Text("Destruir (eliminar) la carpeta original tras subir correctamente", style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedButton(onClick = { onSelectWithPicker(verify, deleteSource) }, modifier = Modifier.fillMaxWidth()) {
 
                     Text("Seleccionar carpeta con Android")
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { onSubmit(path.trim(), verify) }, enabled = path.isNotBlank()) {
+            Button(onClick = { onSubmit(path.trim(), verify, deleteSource) }, enabled = path.isNotBlank()) {
                 Text("Escanear y subir")
             }
         },
@@ -1799,7 +1962,7 @@ internal fun PrimaryAction(
     }
 }
 
-private fun formatBytes(bytes: Long): String {
+internal fun formatBytes(bytes: Long): String {
     if (bytes < 1024) return "$bytes B"
     val units = arrayOf("KB", "MB", "GB", "TB")
     var value = bytes.toDouble()
@@ -1809,4 +1972,22 @@ private fun formatBytes(bytes: Long): String {
         unit++
     } while (value >= 1024 && unit < units.lastIndex)
     return "%.1f %s".format(value, units[unit])
+}
+
+internal fun formatDateTime(mtimeSec: Double): String {
+    if (mtimeSec <= 0.0) return ""
+    return runCatching {
+        val sdf = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale.getDefault())
+        sdf.format(java.util.Date((mtimeSec * 1000.0).toLong()))
+    }.getOrDefault("")
+}
+
+internal fun formatFileMeta(size: Long, mtimeSec: Double, isDirectory: Boolean): String {
+    val dt = formatDateTime(mtimeSec)
+    return if (isDirectory) {
+        if (dt.isNotEmpty()) "Carpeta · $dt" else "Carpeta"
+    } else {
+        val sz = formatBytes(size)
+        if (dt.isNotEmpty()) "$sz · $dt" else sz
+    }
 }

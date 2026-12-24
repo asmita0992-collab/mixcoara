@@ -39,8 +39,9 @@ class PythonBridge(context: Context) {
         verify: Boolean,
         targetDirId: String,
         opId: String,
+        deleteSource: Boolean = false,
     ): BridgeResult =
-        invoke("subir_archivo", sessionId, localPath, verify, targetDirId, opId)
+        invoke("subir_archivo", sessionId, localPath, verify, targetDirId, opId, deleteSource)
 
     fun uploadFolder(
         sessionId: String,
@@ -48,8 +49,9 @@ class PythonBridge(context: Context) {
         verify: Boolean,
         targetDirId: String,
         opId: String,
+        deleteSource: Boolean = false,
     ): BridgeResult =
-        invoke("subir_carpeta", sessionId, localPath, verify, targetDirId, opId)
+        invoke("subir_carpeta", sessionId, localPath, verify, targetDirId, opId, deleteSource)
 
     fun downloadSelection(
         sessionId: String,
@@ -61,6 +63,18 @@ class PythonBridge(context: Context) {
 
     fun deleteSelection(sessionId: String, entriesJson: String): BridgeResult =
         invoke("borrar_seleccion", sessionId, entriesJson)
+
+    fun createFolder(sessionId: String, parentDirId: String, name: String): BridgeResult =
+        invoke("crear_carpeta", sessionId, parentDirId, name)
+
+    fun renameEntry(sessionId: String, entryJson: String, newName: String): BridgeResult =
+        invoke("renombrar_entrada", sessionId, entryJson, newName)
+
+    fun moveEntries(sessionId: String, entriesJson: String, targetDirId: String): BridgeResult =
+        invoke("mover_entradas", sessionId, entriesJson, targetDirId)
+
+    fun listFolders(sessionId: String): BridgeResult =
+        invoke("listar_carpetas", sessionId)
 
     fun downloadAll(sessionId: String, outputDir: String, opId: String): BridgeResult =
         invoke("descargar_todo", sessionId, outputDir, opId)

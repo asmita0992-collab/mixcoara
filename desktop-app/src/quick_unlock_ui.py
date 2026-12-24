@@ -7,10 +7,11 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import customtkinter as ctk
 
-from . import app_pin
+from . import app_pin, backend
 from . import quick_unlock as qu
 from .widgets import (
     BaseModal,
+    ConfirmModal,
     MessageModal,
     PasswordEntry,
     font_body,
@@ -103,6 +104,7 @@ def attempt_quick_unlock(app: "MixcoaraDesktopApp", vault_id: str,
                 err = ""
             except Exception as exc:  # noqa: BLE001
                 err = str(exc) or "No se pudo usar Windows Hello."
+                backend.log_error("quick_unlock_hello_error", exc=exc)
 
             def _ui() -> None:
                 app.set_status("")
@@ -154,6 +156,65 @@ def attempt_quick_unlock(app: "MixcoaraDesktopApp", vault_id: str,
     _ask()
 
 
+def offer_hello_if_needed(app: "MixcoaraDesktopApp", vault_id: str, master: str) -> None:
+    """Si Windows Hello está disponible y aún no se ha ofrecido para esta bóveda, pregunta al desbloquear."""
+    if not vault_id or not master:
+        return
+    if not qu.should_offer_hello(vault_id):
+        return
+
+    def _activate() -> None:
+        qu.mark_offered(vault_id)
+        app.set_status("Esperando Windows Hello…")
+
+        def _worker() -> None:
+            err = ""
+            try:
+                qu.enable_hello(vault_id, master)
+            except qu.win_hello.HelloCancelled:
+                err = ""
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc) or "No se pudo activar Windows Hello."
+                backend.log_error("quick_unlock_offer_error", exc=exc)
+
+            def _ui() -> None:
+                app.set_status("")
+                if err:
+                    MessageModal(app, app.theme, "Windows Hello", err, is_error=True)
+                elif qu.method_for(vault_id) == qu.METHOD_HELLO:
+                    MessageModal(
+                        app,
+                        app.theme,
+                        "Windows Hello activado",
+                        "La próxima vez podrás desbloquear esta bóveda con Windows Hello.",
+                    )
+
+            app.run_on_ui(_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    modal = ConfirmModal(
+        app,
+        app.theme,
+        title="¿Activar Windows Hello?",
+        message=(
+            "¿Quieres usar Windows Hello (PIN, huella o rostro de Windows) para abrir esta bóveda "
+            "más rápido la próxima vez? Podrás cambiarlo después en Configuración."
+        ),
+        confirm_text="Activar Windows Hello",
+        cancel_text="Ahora no",
+        on_confirm=_activate,
+    )
+    # Si el usuario cierra o cancela, marcar como ofrecido para no insistir en cada apertura.
+    orig_destroy = modal.destroy
+
+    def _mark_and_destroy() -> None:
+        qu.mark_offered(vault_id)
+        orig_destroy()
+
+    modal.destroy = _mark_and_destroy  # type: ignore[method-assign]
+
+
 def render_settings_card(parent, app: "MixcoaraDesktopApp", refresh: Callable[[], None]) -> None:
     """Sección «Desbloqueo rápido» para las bóvedas abiertas."""
     theme = app.theme
@@ -175,11 +236,18 @@ def render_settings_card(parent, app: "MixcoaraDesktopApp", refresh: Callable[[]
     targets = []
     cfg = getattr(app, "cloud_config", None)
     if app.cloud_session_id and cfg is not None:
-        targets.append(("Bóveda en la nube: " + (cfg.folder or "Mixcoara"),
-                        qu.cloud_vault_id(cfg.url, cfg.username, cfg.folder)))
+        targets.append((
+            "Bóveda en la nube: " + (cfg.folder or "Mixcoara"),
+            qu.cloud_vault_id(cfg.url, cfg.username, cfg.folder),
+            getattr(app, "cloud_verified_password", None),
+        ))
     if getattr(app, "local_session_id", "") and getattr(app, "local_path", ""):
         try:
-            targets.append(("Bóveda local: " + str(app.local_path), qu.local_vault_id(app.local_path)))
+            targets.append((
+                "Bóveda local: " + str(app.local_path),
+                qu.local_vault_id(app.local_path),
+                getattr(app, "local_verified_password", None),
+            ))
         except Exception:  # noqa: BLE001
             pass
     if not targets:
@@ -187,11 +255,18 @@ def render_settings_card(parent, app: "MixcoaraDesktopApp", refresh: Callable[[]
                      text_color=theme.on_surface, font=font_body(13), anchor="w").pack(fill="x")
         return
 
-    for title, vid in targets:
-        _render_target(inner, app, title, vid, refresh)
+    for title, vid, verified_master in targets:
+        _render_target(inner, app, title, vid, refresh, verified_master=verified_master)
 
 
-def _render_target(inner, app, title: str, vid: str, refresh: Callable[[], None]) -> None:
+def _render_target(
+    inner,
+    app,
+    title: str,
+    vid: str,
+    refresh: Callable[[], None],
+    verified_master: Optional[str] = None,
+) -> None:
     theme = app.theme
     method = qu.method_for(vid)
     names = {qu.METHOD_HELLO: "Windows Hello", qu.METHOD_PIN: "PIN de la app"}
@@ -256,9 +331,12 @@ def _render_target(inner, app, title: str, vid: str, refresh: Callable[[], None]
                 MessageModal(app, theme, "Desbloqueo rápido", "Desbloqueo rápido activado.")
             _refresh()
 
-        SecretPromptModal(app, "Contraseña maestra",
-                          "Escribe la contraseña maestra de esta bóveda para activar el desbloqueo rápido.",
-                          "Contraseña maestra", _with_master)
+        if verified_master:
+            _with_master(verified_master)
+        else:
+            SecretPromptModal(app, "Contraseña maestra",
+                              "Escribe la contraseña maestra de esta bóveda para activar el desbloqueo rápido.",
+                              "Contraseña maestra", _with_master)
 
     def _disable() -> None:
         qu.disable(vid)

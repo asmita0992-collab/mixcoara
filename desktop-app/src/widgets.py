@@ -778,3 +778,131 @@ class SummaryModal(BaseModal):
         make_primary_button(row, theme, text="Entendido", width=120, command=self.destroy).pack(
             side="right"
         )
+
+
+class TextPromptModal(BaseModal):
+    """Diálogo simple para pedir un nombre (Nueva carpeta / Renombrar)."""
+
+    def __init__(
+        self,
+        master,
+        theme: ThemePalette,
+        title: str,
+        message: str,
+        label: str,
+        initial: str = "",
+        confirm_text: str = "Aceptar",
+        on_submit: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        super().__init__(master, theme, title, width=460, height=235)
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box, text=title, text_color=theme.primary, font=font_title(17, bold=True), anchor="w"
+        ).pack(fill="x")
+        if message:
+            ctk.CTkLabel(
+                box,
+                text=message,
+                text_color=theme.on_surface_variant,
+                font=font_small(12),
+                anchor="w",
+                justify="left",
+                wraplength=410,
+            ).pack(fill="x", pady=(4, 10))
+
+        ctk.CTkLabel(
+            box, text=label, text_color=theme.on_surface_variant, font=font_small(12, bold=True), anchor="w"
+        ).pack(fill="x", pady=(0, 4))
+        entry = make_entry(box, theme, placeholder=label)
+        if initial:
+            entry.insert(0, initial)
+        entry.pack(fill="x")
+
+        def _go(_e=None) -> None:
+            val = entry.get().strip()
+            if not val:
+                return
+            self.destroy()
+            if on_submit is not None:
+                on_submit(val)
+
+        entry.bind("<Return>", _go)
+
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(side="bottom", fill="x", pady=(12, 0))
+        make_secondary_button(row, theme, text="Cancelar", width=110, command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+        make_primary_button(row, theme, text=confirm_text, width=130, command=_go).pack(side="right")
+        self.after(60, lambda: (entry.focus_set(), entry.select_range(0, "end")))
+
+
+class FolderPickerModal(BaseModal):
+    """Selector de carpeta destino dentro de una bóveda (para Mover elementos)."""
+
+    def __init__(
+        self,
+        master,
+        theme: ThemePalette,
+        title: str,
+        subtitle: str,
+        dirs: List[dict],
+        exclude_ids: Optional[set] = None,
+        on_select: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        super().__init__(master, theme, title, width=500, height=420)
+        excl = exclude_ids or set()
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box, text=title, text_color=theme.primary, font=font_title(17, bold=True), anchor="w"
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            box,
+            text=subtitle,
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            wraplength=450,
+            justify="left",
+        ).pack(fill="x", pady=(4, 10))
+
+        card = make_card(box, theme, alt=True)
+        card.pack(fill="both", expand=True, pady=(0, 12))
+        scroll = make_scrollable(card, theme)
+        scroll.pack(fill="both", expand=True, padx=6, pady=6)
+
+        def _pick(dir_id: str) -> None:
+            self.destroy()
+            if on_select is not None:
+                on_select(dir_id)
+
+        shown = 0
+        for d in dirs:
+            did = str(d.get("id") or "")
+            if did in excl:
+                continue
+            shown += 1
+            make_secondary_button(
+                scroll,
+                theme,
+                text="📁  " + str(d.get("path") or "Raíz"),
+                anchor="w",
+                height=36,
+                command=lambda target_id=did: _pick(target_id),
+            ).pack(fill="x", pady=3, padx=2)
+
+        if shown == 0:
+            ctk.CTkLabel(
+                scroll,
+                text="No hay otras carpetas disponibles.",
+                text_color=theme.on_surface_variant,
+                font=font_small(12),
+            ).pack(pady=36)
+
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(side="bottom", fill="x")
+        make_secondary_button(row, theme, text="Cancelar", width=110, command=self.destroy).pack(side="right")
