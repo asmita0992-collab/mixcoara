@@ -208,7 +208,7 @@ def planificar_entradas(dav: ClienteWebDAV, llaves: Llaves, entradas: List[Entra
         hijos, errs = listar_carpeta(dav, llaves, carpeta.uuid)
         errores.extend(errs)
         for h in hijos:
-            r = rel / h.nombre
+            r = rel / mn.sanitizar_nombre_local(h.nombre)
             if h.es_dir:
                 dirs.append(r)
                 _actualizar()
@@ -218,7 +218,7 @@ def planificar_entradas(dav: ClienteWebDAV, llaves: Llaves, entradas: List[Entra
                 _actualizar()
 
     for e in entradas:
-        rel = Path(e.nombre)
+        rel = Path(mn.sanitizar_nombre_local(e.nombre))
         if e.es_dir:
             dirs.append(rel)
             _rec(e, rel)

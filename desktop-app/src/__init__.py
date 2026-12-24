@@ -1,0 +1,1 @@
+"""Mixcoara Desktop (Windows / CustomTkinter)."""

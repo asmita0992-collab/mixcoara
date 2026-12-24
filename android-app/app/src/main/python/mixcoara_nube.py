@@ -1434,8 +1434,30 @@ def descifrar_archivo_local(origen: Path, clave_gcm: bytes, destino: Path) -> Pa
 # ===========================================================================
 # Restaurar (primero lee la estructura para conocer totales y soporta multipart)
 # ===========================================================================
+_WIN_INVALID_CHARS = set('<>:"|?*')
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def _nombre_seguro(n: str) -> bool:
     return n not in ("", ".", "..") and "/" not in n and "\\" not in n and "\0" not in n
+
+
+def sanitizar_nombre_local(n: str) -> str:
+    """En Windows reemplaza caracteres y nombres reservados inválidos al guardar en disco."""
+    if os.name != "nt":
+        return n
+    limpio = "".join("_" if (c in _WIN_INVALID_CHARS or ord(c) < 32) else c for c in n)
+    limpio = limpio.rstrip(" .")
+    if not limpio:
+        limpio = "_"
+    base = limpio.split(".", 1)[0].upper()
+    if base in _WIN_RESERVED_NAMES:
+        limpio = f"_{limpio}"
+    return limpio
 
 
 def planificar_restauracion(dav: ClienteWebDAV, llaves: Llaves, prog: Progreso):
@@ -1471,7 +1493,7 @@ def planificar_restauracion(dav: ClienteWebDAV, llaves: Llaves, prog: Progreso):
                 if (n == f"{uuid_hijo}.bin" or n.endswith(".part")) and not d:
                     tam = (tam or 0) + t
 
-            rel_hijo = rel / nombre
+            rel_hijo = rel / sanitizar_nombre_local(nombre)
             if tam is not None:
                 archivos.append((uuid_hijo, rel_hijo, tam))
             else:

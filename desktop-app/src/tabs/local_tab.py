@@ -1,0 +1,1046 @@
+"""Pestaña 2: Bóvedas locales independientes (MIXCOARA-DIRECTORY-1) + compatibilidad .mixcoara."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from tkinter import filedialog
+from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
+
+import customtkinter as ctk
+
+from .. import backend, paths
+from ..widgets import (
+    BaseModal,
+    HeroCard,
+    MessageModal,
+    PasswordEntry,
+    ProgressModal,
+    RecoveryKeyModal,
+    SummaryModal,
+    font_body,
+    font_mono,
+    font_small,
+    font_title,
+    make_card,
+    make_danger_button,
+    make_entry,
+    make_primary_button,
+    make_scrollable,
+    make_secondary_button,
+    make_section_label,
+)
+from ..win_helpers import format_bytes, set_prevent_sleep
+
+if TYPE_CHECKING:
+    from ..app import MixcoaraDesktopApp
+
+
+class _LocalAuthModal(BaseModal):
+    """Modal para crear, abrir o recuperar una bóveda local."""
+
+    def __init__(
+        self,
+        master,
+        app: "MixcoaraDesktopApp",
+        base_path: str,
+        creating: bool,
+        on_submit: Callable[[str, str, bool, str], None],
+    ) -> None:
+        self._app = app
+        self._base_path = base_path
+        self._creating = creating
+        self._recovering = False
+        self._on_submit = on_submit
+        title = "Crear bóveda local" if creating else "Abrir bóveda local"
+        super().__init__(master, app.theme, title, width=510, height=430 if creating else 360)
+        self._box = ctk.CTkFrame(self, fg_color="transparent")
+        self._box.pack(fill="both", expand=True, padx=22, pady=18)
+        self._render()
+
+    def _render(self) -> None:
+        for c in self._box.winfo_children():
+            c.destroy()
+        theme = self._app.theme
+        title = (
+            "Recuperar bóveda local"
+            if self._recovering
+            else ("Crear bóveda local" if self._creating else "Abrir bóveda local")
+        )
+        self.title(title)
+
+        ctk.CTkLabel(
+            self._box, text=title, text_color=theme.primary, font=font_title(17, bold=True), anchor="w"
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            self._box,
+            text=self._base_path,
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+            wraplength=460,
+            justify="left",
+        ).pack(fill="x", pady=(4, 12))
+
+        name_e = None
+        if self._creating:
+            ctk.CTkLabel(
+                self._box,
+                text="Nombre de la carpeta nueva",
+                text_color=theme.on_surface_variant,
+                font=font_small(12, bold=True),
+                anchor="w",
+            ).pack(fill="x", pady=(0, 4))
+            name_e = make_entry(self._box, theme, placeholder="MiBovedaLocal")
+            name_e.insert(0, "MiBovedaLocal")
+            name_e.pack(fill="x", pady=(0, 10))
+
+        rec_e = None
+        if self._recovering:
+            rec_e = PasswordEntry(self._box, theme, "Clave de recuperación de esta bóveda")
+            rec_e.pack(fill="x", pady=(0, 10))
+
+        pw_label = (
+            "Contraseña nueva de la bóveda local (mínimo 12)"
+            if (self._creating or self._recovering)
+            else "Contraseña actual de esta bóveda local"
+        )
+        pw_e = PasswordEntry(self._box, theme, pw_label, on_return=lambda: _go())
+        pw_e.pack(fill="x", pady=(0, 10))
+
+        rep_e = None
+        if self._creating or self._recovering:
+            rep_e = PasswordEntry(self._box, theme, "Repite la contraseña nueva", on_return=lambda: _go())
+            rep_e.pack(fill="x", pady=(0, 10))
+        else:
+            ctk.CTkLabel(
+                self._box,
+                text="Es la contraseña propia con la que se creó esta bóveda, no la de WebDAV.",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+                anchor="w",
+                wraplength=460,
+            ).pack(fill="x", pady=(0, 8))
+
+            def _switch_recover() -> None:
+                self._recovering = True
+                self.geometry("510x450")
+                self._render()
+
+            make_secondary_button(
+                self._box, theme, text="Olvidé la contraseña (usar recuperación)", height=32, command=_switch_recover
+            ).pack(anchor="w", pady=(0, 8))
+
+        def _go() -> None:
+            pw = pw_e.get()
+            if not pw:
+                MessageModal(self, theme, "Contraseña vacía", "Introduce la contraseña.", is_error=True)
+                return
+            if self._creating or self._recovering:
+                if len(pw) < 12:
+                    MessageModal(
+                        self, theme, "Contraseña muy corta", "Usa una contraseña de al menos 12 caracteres.", is_error=True
+                    )
+                    return
+                if rep_e is not None and pw != rep_e.get():
+                    MessageModal(self, theme, "No coinciden", "Las contraseñas no coinciden.", is_error=True)
+                    return
+            target = self._base_path
+            if self._creating and name_e is not None:
+                folder_name = name_e.get().strip()
+                if not folder_name or folder_name in (".", "..") or "/" in folder_name or "\\" in folder_name:
+                    MessageModal(self, theme, "Nombre inválido", "Usa un nombre de carpeta válido.", is_error=True)
+                    return
+                target = str(Path(self._base_path) / folder_name)
+            recovery = rec_e.get().strip() if rec_e is not None else ""
+            if self._recovering and not recovery:
+                MessageModal(self, theme, "Falta la clave", "Introduce la clave de recuperación.", is_error=True)
+                return
+            self.destroy()
+            self._on_submit(target, pw, self._creating, recovery)
+
+        btn_row = ctk.CTkFrame(self._box, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x", pady=(10, 0))
+        make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+        action_lbl = "Crear" if self._creating else ("Recuperar" if self._recovering else "Abrir")
+        make_primary_button(btn_row, theme, text=action_lbl, width=130, command=_go).pack(side="right")
+
+        self.after(40, lambda: pw_e.entry.focus_set())
+
+
+class _LocalImportModal(BaseModal):
+    def __init__(
+        self,
+        master,
+        app: "MixcoaraDesktopApp",
+        is_folder: bool,
+        on_submit: Callable[[str], None],
+    ) -> None:
+        title = "Añadir carpeta a la bóveda local" if is_folder else "Añadir archivo a la bóveda local"
+        super().__init__(master, app.theme, title, width=520, height=265)
+        theme = app.theme
+
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box, text=title, text_color=theme.primary, font=font_title(17, bold=True), anchor="w"
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            box,
+            text="El original no se elimina. El contenido se cifrará dentro de la carpeta actual de la bóveda.",
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            justify="left",
+            wraplength=470,
+        ).pack(fill="x", pady=(4, 12))
+
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", pady=(0, 14))
+        entry = make_entry(
+            row,
+            theme,
+            placeholder=r"C:\Users\...\carpeta" if is_folder else r"C:\Users\...\archivo.ext",
+        )
+        entry.pack(side="left", fill="x", expand=True)
+
+        def _browse() -> None:
+            picked = (
+                filedialog.askdirectory(parent=self, title="Seleccionar carpeta")
+                if is_folder
+                else filedialog.askopenfilename(parent=self, title="Seleccionar archivo")
+            )
+            if picked:
+                entry.delete(0, "end")
+                entry.insert(0, picked)
+
+        make_secondary_button(
+            row, theme, text="Examinar…", width=105, height=38, command=_browse
+        ).pack(side="left", padx=(8, 0))
+
+        btn_row = ctk.CTkFrame(box, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x")
+
+        def _go() -> None:
+            raw = entry.get().strip().strip('"')
+            p = Path(raw)
+            if not raw or (is_folder and not p.is_dir()) or (not is_folder and not p.is_file()):
+                MessageModal(
+                    self,
+                    theme,
+                    "Ruta no válida",
+                    f"Selecciona una {'carpeta' if is_folder else 'ruta de archivo'} existente.",
+                    is_error=True,
+                )
+                return
+            self.destroy()
+            on_submit(str(p))
+
+        make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+        make_primary_button(btn_row, theme, text="Importar y cifrar", width=155, command=_go).pack(
+            side="right"
+        )
+
+
+class _LocalExportModal(BaseModal):
+    def __init__(
+        self,
+        master,
+        app: "MixcoaraDesktopApp",
+        item: Dict[str, Any],
+        on_submit: Callable[[str], None],
+    ) -> None:
+        super().__init__(master, app.theme, "Exportar copia descifrada", width=520, height=265)
+        theme = app.theme
+        default_dir = str(paths.mixcoara_downloads_dir() / "Descifrados")
+
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box,
+            text="Exportar copia descifrada",
+            text_color=theme.primary,
+            font=font_title(17, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            box,
+            text=f"«{item['name']}»: la copia exportada quedará SIN cifrar fuera de la bóveda. No sobrescribe destinos existentes.",
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            justify="left",
+            wraplength=470,
+        ).pack(fill="x", pady=(4, 12))
+
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", pady=(0, 14))
+        entry = make_entry(row, theme, placeholder=default_dir)
+        entry.insert(0, default_dir)
+        entry.pack(side="left", fill="x", expand=True)
+
+        def _browse() -> None:
+            picked = filedialog.askdirectory(parent=self, title="Carpeta de destino")
+            if picked:
+                entry.delete(0, "end")
+                entry.insert(0, picked)
+
+        make_secondary_button(row, theme, text="Elegir…", width=100, height=38, command=_browse).pack(
+            side="left", padx=(8, 0)
+        )
+
+        btn_row = ctk.CTkFrame(box, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x")
+
+        def _go() -> None:
+            raw = entry.get().strip().strip('"') or default_dir
+            folder = Path(raw)
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                MessageModal(self, theme, "Destino no accesible", str(exc), is_error=True)
+                return
+            self.destroy()
+            on_submit(str(folder))
+
+        make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+        make_primary_button(btn_row, theme, text="Exportar aquí", width=145, command=_go).pack(
+            side="right"
+        )
+
+
+class LocalTab(ctk.CTkFrame):
+    def __init__(self, master, app: "MixcoaraDesktopApp") -> None:
+        super().__init__(master, fg_color=app.theme.background, corner_radius=0)
+        self.app = app
+        self._show_manual = False
+        self._busy_local = False
+        self._active_op_id = ""
+        self._progress_modal: Optional[ProgressModal] = None
+        self.render()
+
+    def render(self) -> None:
+        for child in self.winfo_children():
+            child.destroy()
+
+        if self.app.local_legacy_mode and self.app.cloud_session_id and not self.app.local_session_id:
+            self._render_legacy_mixcoara()
+        elif not self.app.local_session_id:
+            self._render_picker()
+        else:
+            self._render_explorer()
+
+    # ------------------------------------------------------------------
+    # Vista 1: Lista / Crear / Abrir bóveda local
+    # ------------------------------------------------------------------
+    def _render_picker(self) -> None:
+        theme = self.app.theme
+        scroll = make_scrollable(self, theme)
+        scroll.pack(fill="both", expand=True)
+
+        body = ctk.CTkFrame(scroll, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=24, pady=20)
+
+        HeroCard(
+            body,
+            theme,
+            title="Bóvedas locales",
+            body="Directorios cifrados independientes (MIXCOARA-DIRECTORY-1) con contraseña propia. Sin nube ni WebDAV.",
+            icon_image=self.app.icon_image(56),
+        ).pack(fill="x", pady=(0, 16))
+
+        btn_row = ctk.CTkFrame(body, fg_color="transparent")
+        btn_row.pack(fill="x", pady=(0, 10))
+        make_primary_button(
+            btn_row,
+            theme,
+            text="Crear bóveda local nueva",
+            command=lambda: self._pick_vault(creating=True),
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        make_secondary_button(
+            btn_row,
+            theme,
+            text="Añadir / abrir existente",
+            height=40,
+            command=lambda: self._pick_vault(creating=False),
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        # Entrada manual opcional
+        manual_toggle = make_secondary_button(
+            body,
+            theme,
+            text="Ocultar entrada manual" if self._show_manual else "Usar ruta local manual",
+            height=32,
+            command=self._toggle_manual,
+        )
+        manual_toggle.pack(anchor="w", pady=(4, 8))
+
+        if self._show_manual:
+            m_card = make_card(body, theme)
+            m_card.pack(fill="x", pady=(0, 14))
+            m_in = ctk.CTkFrame(m_card, fg_color="transparent")
+            m_in.pack(fill="x", padx=16, pady=12)
+
+            m_entry = make_entry(m_in, theme, placeholder=r"C:\Users\...\MiCarpeta")
+            m_entry.pack(fill="x", pady=(0, 10))
+
+            m_btns = ctk.CTkFrame(m_in, fg_color="transparent")
+            m_btns.pack(fill="x")
+            make_primary_button(
+                m_btns,
+                theme,
+                text="Crear dentro",
+                height=34,
+                command=lambda: self._open_auth_if_valid(m_entry.get(), creating=True),
+            ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+            make_secondary_button(
+                m_btns,
+                theme,
+                text="Abrir esta bóveda",
+                height=34,
+                command=lambda: self._open_auth_if_valid(m_entry.get(), creating=False),
+            ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        # Bóvedas recientes
+        recents = self.app.store.load_recent_local_vaults()
+        if recents:
+            make_section_label(body, theme, "BÓVEDAS LOCALES RECIENTES").pack(
+                fill="x", pady=(10, 6)
+            )
+            for rpath in recents:
+                self._render_recent_card(body, rpath)
+
+        # Compatibilidad .mixcoara (visible cuando la bóveda WebDAV está abierta)
+        if self.app.cloud_session_id:
+            ctk.CTkFrame(body, height=1, fg_color=theme.border_color).pack(fill="x", pady=16)
+            make_secondary_button(
+                body,
+                theme,
+                text="Compatibilidad: archivos .mixcoara anteriores (usa llave WebDAV)",
+                height=38,
+                command=self._enter_legacy,
+            ).pack(fill="x")
+
+    def _render_recent_card(self, parent: ctk.CTkFrame, rpath: str) -> None:
+        theme = self.app.theme
+        card = make_card(parent, theme)
+        card.pack(fill="x", pady=4)
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=10)
+
+        p_obj = Path(rpath)
+        info = ctk.CTkFrame(row, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True)
+
+        name_lbl = ctk.CTkLabel(
+            info,
+            text=p_obj.name or rpath,
+            text_color=theme.on_surface,
+            font=font_body(13, bold=True),
+            anchor="w",
+        )
+        name_lbl.pack(fill="x")
+        path_lbl = ctk.CTkLabel(
+            info,
+            text=rpath,
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+        )
+        path_lbl.pack(fill="x")
+
+        make_secondary_button(
+            row,
+            theme,
+            text="✕",
+            width=34,
+            height=32,
+            command=lambda p=rpath: self._remove_recent(p),
+        ).pack(side="right", padx=(6, 0))
+        make_primary_button(
+            row,
+            theme,
+            text="Abrir",
+            width=84,
+            height=32,
+            command=lambda p=rpath: self._open_auth_modal(p, creating=False),
+        ).pack(side="right")
+
+        for w in (info, name_lbl, path_lbl):
+            w.bind("<Button-1>", lambda _e, p=rpath: self._open_auth_modal(p, creating=False))
+            w.configure(cursor="hand2")
+
+    def _toggle_manual(self) -> None:
+        self._show_manual = not self._show_manual
+        self.render()
+
+    def _remove_recent(self, path_str: str) -> None:
+        self.app.store.remove_recent_local_vault(path_str)
+        self.render()
+
+    def _pick_vault(self, creating: bool) -> None:
+        title = (
+            "Elige la carpeta donde crear la bóveda local"
+            if creating
+            else "Selecciona la carpeta de tu bóveda local"
+        )
+        picked = filedialog.askdirectory(parent=self.app, title=title)
+        if picked:
+            self._open_auth_modal(picked, creating=creating)
+
+    def _open_auth_if_valid(self, raw_path: str, creating: bool) -> None:
+        cleaned = raw_path.strip().strip('"')
+        if not cleaned or not Path(cleaned).is_dir():
+            MessageModal(
+                self.app,
+                self.app.theme,
+                "Ruta no válida",
+                "Indica una carpeta existente.",
+                is_error=True,
+            )
+            return
+        self._open_auth_modal(cleaned, creating=creating)
+
+    def _open_auth_modal(self, base_path: str, creating: bool) -> None:
+        _LocalAuthModal(
+            self.app,
+            self.app,
+            base_path=base_path,
+            creating=creating,
+            on_submit=self._do_open_or_create,
+        )
+
+    def _do_open_or_create(
+        self, target_path: str, password: str, creating: bool, recovery: str
+    ) -> None:
+        self._busy_local = True
+        self.app.set_busy(True)
+        self.app.set_status("Derivando llave y abriendo bóveda local…")
+
+        def _worker() -> None:
+            if recovery:
+                ok, data, msg = backend.local_dispatch(
+                    "recover",
+                    {"path": target_path, "recovery": recovery, "new_password": password},
+                )
+            elif creating:
+                ok, data, msg = backend.local_dispatch(
+                    "create", {"path": target_path, "password": password}
+                )
+            else:
+                ok, data, msg = backend.local_dispatch(
+                    "open", {"path": target_path, "password": password}
+                )
+
+            def _done() -> None:
+                self._busy_local = False
+                self.app.set_busy(False)
+                self.app.set_status("")
+                if not ok:
+                    MessageModal(
+                        self.app,
+                        self.app.theme,
+                        "No se pudo abrir la bóveda local",
+                        msg,
+                        is_error=True,
+                    )
+                    return
+                stored_path = str(data.get("path") or target_path)
+                self.app.store.add_recent_local_vault(stored_path)
+                self.app.local_session_id = str(data.get("session") or "")
+                self.app.local_path = stored_path
+                self.app.local_parent = ""
+                self.app.local_crumbs = []
+                self.app.local_visible = False
+                self._reload_entries()
+
+                rec_key = str(data.get("recovery") or "")
+                if rec_key:
+                    RecoveryKeyModal(
+                        self.app,
+                        self.app.theme,
+                        recovery_key=rec_key,
+                        title="Guarda tu clave de recuperación local",
+                        subtitle="Esta clave pertenece solo a esta bóveda local. Sin contraseña ni clave no podrás recuperar sus archivos.",
+                    )
+
+            self.app.run_on_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Vista 2: Explorador de bóveda local abierta
+    # ------------------------------------------------------------------
+    def _reload_entries(self) -> None:
+        sid = self.app.local_session_id
+        if not sid:
+            return
+        parent = self.app.local_parent
+
+        def _worker() -> None:
+            ok, data, msg = backend.local_dispatch("list", {"sid": sid, "parent": parent})
+
+            def _done() -> None:
+                if ok:
+                    self.app.local_entries = list(data.get("entries") or [])
+                else:
+                    MessageModal(self.app, self.app.theme, "Error de lectura", msg, is_error=True)
+                self.render()
+
+            self.app.run_on_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_explorer(self) -> None:
+        theme = self.app.theme
+        visible = self.app.local_visible
+        entries = self.app.local_entries
+
+        # Toolbar
+        toolbar = ctk.CTkFrame(self, fg_color=theme.surface, corner_radius=0)
+        toolbar.pack(fill="x")
+        tb_in = ctk.CTkFrame(toolbar, fg_color="transparent")
+        tb_in.pack(fill="x", padx=20, pady=10)
+
+        if self.app.local_crumbs:
+            make_secondary_button(
+                tb_in,
+                theme,
+                text="↑ Subir nivel",
+                width=110,
+                height=34,
+                command=self._go_up,
+            ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkLabel(
+            tb_in,
+            text=f"Bóveda local: {Path(self.app.local_path).name}",
+            text_color=theme.on_surface,
+            font=font_body(14, bold=True),
+        ).pack(side="left")
+
+        make_danger_button(
+            tb_in, theme, text="Bloquear", width=96, height=34, command=self._lock_local
+        ).pack(side="right", padx=(6, 0))
+        make_secondary_button(
+            tb_in, theme, text="↻ Actualizar", width=105, height=34, command=self._reload_entries
+        ).pack(side="right", padx=6)
+        make_secondary_button(
+            tb_in,
+            theme,
+            text="Ocultar lista" if visible else "Mostrar lista",
+            width=116,
+            height=34,
+            command=self._toggle_visibility,
+        ).pack(side="right", padx=6)
+
+        scroll = make_scrollable(self, theme)
+        scroll.pack(fill="both", expand=True)
+        body = ctk.CTkFrame(scroll, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=24, pady=16)
+
+        # Ruta y breadcrumbs
+        if visible:
+            ctk.CTkLabel(
+                body,
+                text=self.app.local_path,
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+                anchor="w",
+            ).pack(fill="x")
+            crumb_str = "Raíz" + "".join(f" / {name}" for _cid, name in self.app.local_crumbs)
+            ctk.CTkLabel(
+                body,
+                text=crumb_str,
+                text_color=theme.primary,
+                font=font_body(13, bold=True),
+                anchor="w",
+            ).pack(fill="x", pady=(2, 12))
+
+        # Botones Añadir archivo / Añadir carpeta
+        add_row = ctk.CTkFrame(body, fg_color="transparent")
+        add_row.pack(fill="x", pady=(0, 14))
+        make_primary_button(
+            add_row,
+            theme,
+            text="Añadir archivo",
+            command=lambda: self._open_import(is_folder=False),
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        make_secondary_button(
+            add_row,
+            theme,
+            text="Añadir carpeta",
+            height=40,
+            command=lambda: self._open_import(is_folder=True),
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        if not visible:
+            HeroCard(
+                body,
+                theme,
+                title="Contenido local oculto",
+                body="Los archivos y rutas de esta bóveda están ocultos por privacidad. Pulsa «Mostrar contenido» para verlos.",
+                icon_image=self.app.icon_image(54),
+                accent_color=theme.secondary,
+            ).pack(fill="x", pady=(4, 12))
+            make_secondary_button(
+                body, theme, text="Mostrar contenido", height=42, command=self._toggle_visibility
+            ).pack(fill="x")
+            return
+
+        if not entries:
+            empty = make_card(body, theme, alt=True)
+            empty.pack(fill="x", pady=8)
+            ctk.CTkLabel(
+                empty,
+                text="Esta carpeta de la bóveda está vacía",
+                text_color=theme.on_surface,
+                font=font_title(15, bold=True),
+            ).pack(pady=(22, 4))
+            ctk.CTkLabel(
+                empty,
+                text="Usa «Añadir archivo» o «Añadir carpeta» para importar contenido cifrado (los originales no se borran).",
+                text_color=theme.on_surface_variant,
+                font=font_body(12),
+            ).pack(pady=(0, 22))
+            return
+
+        for item in entries:
+            self._render_local_item(body, item)
+
+    def _render_local_item(self, parent: ctk.CTkFrame, item: Dict[str, Any]) -> None:
+        theme = self.app.theme
+        is_dir = bool(item.get("dir"))
+        card = make_card(parent, theme)
+        card.pack(fill="x", pady=4)
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=10)
+
+        badge = ctk.CTkLabel(
+            row,
+            text="DIR" if is_dir else "FILE",
+            width=44,
+            height=34,
+            corner_radius=8,
+            fg_color=theme.secondary_container if is_dir else theme.primary_container,
+            text_color=theme.secondary if is_dir else theme.primary,
+            font=font_mono(11),
+        )
+        badge.pack(side="left", padx=(0, 12))
+
+        info = ctk.CTkFrame(row, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True)
+
+        name_lbl = ctk.CTkLabel(
+            info,
+            text=str(item["name"]),
+            text_color=theme.on_surface,
+            font=font_body(13, bold=True),
+            anchor="w",
+        )
+        name_lbl.pack(fill="x")
+        sub_lbl = ctk.CTkLabel(
+            info,
+            text="Carpeta" if is_dir else format_bytes(int(item.get("size") or 0)),
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+        )
+        sub_lbl.pack(fill="x")
+
+        make_secondary_button(
+            row,
+            theme,
+            text="Exportar copia",
+            width=120,
+            height=32,
+            command=lambda it=item: self._open_export(it),
+        ).pack(side="right", padx=(6, 0))
+
+        if is_dir:
+            make_primary_button(
+                row,
+                theme,
+                text="Abrir ▸",
+                width=82,
+                height=32,
+                command=lambda it=item: self._enter_dir(it),
+            ).pack(side="right")
+
+            for w in (info, name_lbl, sub_lbl, badge):
+                w.bind("<Button-1>", lambda _e, it=item: self._enter_dir(it))
+                w.configure(cursor="hand2")
+
+    def _toggle_visibility(self) -> None:
+        self.app.local_visible = not self.app.local_visible
+        self.render()
+
+    def _enter_dir(self, item: Dict[str, Any]) -> None:
+        self.app.local_parent = str(item["id"])
+        self.app.local_crumbs.append((str(item["id"]), str(item["name"])))
+        self._reload_entries()
+
+    def _go_up(self) -> None:
+        if not self.app.local_crumbs:
+            return
+        self.app.local_crumbs.pop()
+        self.app.local_parent = self.app.local_crumbs[-1][0] if self.app.local_crumbs else ""
+        self._reload_entries()
+
+    def _lock_local(self) -> None:
+        self.app.lock_local_vault()
+
+    def _open_import(self, is_folder: bool) -> None:
+        _LocalImportModal(
+            self.app,
+            self.app,
+            is_folder=is_folder,
+            on_submit=lambda src: self._start_local_op("import", source=src),
+        )
+
+    def _open_export(self, item: Dict[str, Any]) -> None:
+        _LocalExportModal(
+            self.app,
+            self.app,
+            item=item,
+            on_submit=lambda out_dir: self._start_local_op(
+                "export", entry=str(item["id"]), output=out_dir
+            ),
+        )
+
+    def _start_local_op(
+        self, kind: str, source: str = "", entry: str = "", output: str = ""
+    ) -> None:
+        sid = self.app.local_session_id
+        if not sid or self._busy_local:
+            return
+        self._busy_local = True
+        self.app.set_busy(True)
+        if self.app.prevent_sleep:
+            set_prevent_sleep(True)
+
+        title = "Importando y cifrando…" if kind == "import" else "Exportando copia descifrada…"
+        self._progress_modal = ProgressModal(
+            self.app,
+            self.app.theme,
+            title=title,
+            on_cancel=self._cancel_local_op,
+            note="Los archivos originales no se borran.",
+        )
+
+        def _launch() -> None:
+            ok, data, msg = backend.local_dispatch(
+                "start",
+                {
+                    "sid": sid,
+                    "kind": kind,
+                    "source": source,
+                    "parent": self.app.local_parent,
+                    "entry": entry,
+                    "output": output,
+                },
+            )
+
+            def _after_launch() -> None:
+                if not ok:
+                    self._finish_local_op(error=msg, open_folder=None)
+                    return
+                self._active_op_id = str(data.get("operation") or "")
+                self.app.after(180, lambda: self._poll_local_op(output if kind == "export" else None))
+
+            self.app.run_on_ui(_after_launch)
+
+        threading.Thread(target=_launch, daemon=True).start()
+
+    def _cancel_local_op(self) -> None:
+        oid = self._active_op_id
+        if oid:
+            threading.Thread(
+                target=lambda: backend.local_dispatch("cancel", {"oid": oid}), daemon=True
+            ).start()
+
+    def _poll_local_op(self, open_folder: Optional[str]) -> None:
+        oid = self._active_op_id
+        if not oid:
+            return
+
+        def _worker() -> None:
+            ok, data, msg = backend.local_dispatch("poll", {"oid": oid})
+
+            def _ui() -> None:
+                if not ok:
+                    self._finish_local_op(error=msg, open_folder=None)
+                    return
+                if self._progress_modal is not None:
+                    self._progress_modal.update_local(data)
+                if data.get("finished"):
+                    err = str(data.get("error") or "")
+                    res_msg = str((data.get("result") or {}).get("message") or "Operación terminada.")
+                    threading.Thread(
+                        target=lambda: backend.local_dispatch("forget", {"oid": oid}), daemon=True
+                    ).start()
+                    self._finish_local_op(
+                        error=err or None,
+                        success_msg=res_msg,
+                        open_folder=open_folder if not err else None,
+                    )
+                else:
+                    self.app.after(180, lambda: self._poll_local_op(open_folder))
+
+            self.app.run_on_ui(_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_local_op(
+        self,
+        error: Optional[str] = None,
+        success_msg: str = "",
+        open_folder: Optional[str] = None,
+    ) -> None:
+        self._active_op_id = ""
+        self._busy_local = False
+        self.app.set_busy(False)
+        set_prevent_sleep(False)
+        if self._progress_modal is not None:
+            self._progress_modal.safe_close()
+            self._progress_modal = None
+        if error:
+            MessageModal(self.app, self.app.theme, "No se completó la operación", error, is_error=True)
+        elif success_msg:
+            MessageModal(
+                self.app,
+                self.app.theme,
+                "Mixcoara Local",
+                success_msg,
+                open_path=open_folder,
+            )
+        self._reload_entries()
+
+    # ------------------------------------------------------------------
+    # Vista 3: Compatibilidad archivos .mixcoara anteriores (usa llave WebDAV)
+    # ------------------------------------------------------------------
+    def _enter_legacy(self) -> None:
+        self.app.local_legacy_mode = True
+        self.render()
+
+    def _exit_legacy(self) -> None:
+        self.app.local_legacy_mode = False
+        self.render()
+
+    def _render_legacy_mixcoara(self) -> None:
+        theme = self.app.theme
+        scroll = make_scrollable(self, theme)
+        scroll.pack(fill="both", expand=True)
+
+        body = ctk.CTkFrame(scroll, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=24, pady=20)
+
+        make_secondary_button(
+            body,
+            theme,
+            text="← Volver a bóvedas locales independientes",
+            height=34,
+            command=self._exit_legacy,
+        ).pack(anchor="w", pady=(0, 12))
+
+        HeroCard(
+            body,
+            theme,
+            title="Compatibilidad .mixcoara",
+            body="Función anterior para archivos sueltos. Requiere la bóveda de nube abierta y usa su llave de contenido.",
+            icon_image=self.app.icon_image(54),
+            accent_color=theme.tertiary,
+        ).pack(fill="x", pady=(0, 16))
+
+        make_section_label(body, theme, "ARCHIVO A PROCESAR").pack(fill="x", pady=(0, 6))
+        card = make_card(body, theme)
+        card.pack(fill="x", pady=(0, 14))
+        c_in = ctk.CTkFrame(card, fg_color="transparent")
+        c_in.pack(fill="x", padx=16, pady=14)
+
+        row = ctk.CTkFrame(c_in, fg_color="transparent")
+        row.pack(fill="x", pady=(0, 10))
+        path_e = make_entry(row, theme, placeholder=r"C:\Users\...\archivo")
+        path_e.pack(side="left", fill="x", expand=True)
+
+        def _browse() -> None:
+            picked = filedialog.askopenfilename(parent=self.app, title="Elegir archivo")
+            if picked:
+                path_e.delete(0, "end")
+                path_e.insert(0, picked)
+
+        make_secondary_button(row, theme, text="Examinar…", width=105, height=38, command=_browse).pack(
+            side="left", padx=(8, 0)
+        )
+
+        dl_base = paths.mixcoara_downloads_dir()
+        ctk.CTkLabel(
+            c_in,
+            text=(
+                f"Destinos automáticos:\n"
+                f"• Cifrado: {dl_base / 'BovedaLocal'}\\<archivo>.mixcoara\n"
+                f"• Descifrado: {dl_base / 'Descifrados'}\\<archivo>"
+            ),
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(0, 14))
+
+        def _run_legacy(encrypt: bool) -> None:
+            sid = self.app.cloud_session_id
+            src = path_e.get().strip().strip('"')
+            if not sid or not src or not Path(src).is_file():
+                MessageModal(
+                    self.app, theme, "Archivo no válido", "Selecciona un archivo existente.", is_error=True
+                )
+                return
+            if encrypt:
+                self.app.run_webdav_transfer(
+                    title="Cifrado local (.mixcoara)",
+                    launch_fn=lambda op_id: backend.encrypt_local_legacy(sid, src, "", op_id),
+                    on_completed=lambda res: SummaryModal(
+                        self.app,
+                        self.app.theme,
+                        title="Archivo cifrado localmente",
+                        files_count=1,
+                        folders_count=0,
+                        bytes_count=int((res or {}).get("bytes") or 0),
+                        elapsed_sec=0.0,
+                        destination=str((res or {}).get("destino") or ""),
+                        errors=[],
+                        open_folder=str((res or {}).get("destino") or ""),
+                    ),
+                )
+            else:
+                self.app.run_webdav_transfer(
+                    title="Descifrado local (.mixcoara)",
+                    launch_fn=lambda op_id: backend.decrypt_local_legacy(sid, src, "", op_id),
+                    on_completed=lambda res: SummaryModal(
+                        self.app,
+                        self.app.theme,
+                        title="Archivo descifrado localmente",
+                        files_count=1,
+                        folders_count=0,
+                        bytes_count=int((res or {}).get("bytes") or 0),
+                        elapsed_sec=0.0,
+                        destination=str((res or {}).get("destino") or ""),
+                        errors=[],
+                        open_folder=str((res or {}).get("destino") or ""),
+                    ),
+                )
+
+        make_primary_button(
+            c_in, theme, text="Cifrar a Bóveda Local (.mixcoara)", command=lambda: _run_legacy(True)
+        ).pack(fill="x", pady=(0, 8))
+        make_secondary_button(
+            c_in, theme, text="Descifrar archivo (.mixcoara)", height=40, command=lambda: _run_legacy(False)
+        ).pack(fill="x")

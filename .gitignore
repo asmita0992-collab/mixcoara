@@ -1,4 +1,4 @@
-# Firma y credenciales (NO subir al repo)
+ Firma y credenciales (NO subir al repo)
 *.jks
 keystore.properties
 keystore-base64.txt
@@ -9,3 +9,11 @@ android-app/build/
 .gradle/
 android-app/app/src/main/python/__pycache__/
 android-app/app/src/main/python/tests/
+
+# Desktop Windows (CustomTkinter / PyInstaller)
+desktop-app/.venv/
+desktop-app/build/
+desktop-app/dist/
+desktop-app/**/__pycache__/
+*.pyc
+*.exe

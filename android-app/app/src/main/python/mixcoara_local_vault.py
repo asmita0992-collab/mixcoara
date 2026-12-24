@@ -362,6 +362,22 @@ def _import(s, source, parent, op):
         for blob in created: blob.unlink(missing_ok=True)
         raise
 
+_WIN_BAD = set('<>:"|?*')
+_WIN_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+def _safe_export(name):
+    name = _safe(name)
+    if os.name != "nt":
+        return name
+    clean = "".join("_" if (c in _WIN_BAD or ord(c) < 32) else c for c in name).rstrip(" .") or "_"
+    if clean.split(".", 1)[0].upper() in _WIN_RESERVED:
+        clean = "_" + clean
+    return clean
+
 def _export(s, ident, output, op):
     nodes={n["id"]:n for n in s["nodes"]}
     root=nodes.get(ident)
@@ -371,14 +387,16 @@ def _export(s, ident, output, op):
         raise VaultError("El destino debe ser una carpeta fuera de la bóveda.")
     chosen=[]
     def collect(n, rel):
-        chosen.append((n, rel/_safe(n["name"])))
+        safe_n = _safe_export(n["name"])
+        chosen.append((n, rel/safe_n))
         if n["dir"]:
             for child in s["nodes"]:
-                if child["parent"] == n["id"]: collect(child, rel/n["name"])
+                if child["parent"] == n["id"]: collect(child, rel/safe_n)
     collect(root,Path())
     total=sum(n["size"] for n,_ in chosen if not n["dir"])
     if shutil.disk_usage(out).free < total+1024*1024: raise VaultError("Espacio insuficiente para exportar.")
-    target=out/_safe(root["name"])
+    root_name = _safe_export(root["name"])
+    target=out/root_name
     if target.exists(): raise VaultError("El destino ya existe. Elige otra carpeta; no se sobrescribe.")
     work=out/(".mixcoara-export-"+_id()); work.mkdir()
     _phase(op,"Descifrando y verificando",total)
@@ -395,7 +413,7 @@ def _export(s, ident, output, op):
                 op["files"]+=1
         _check(op)
         if target.exists(): raise VaultError("El destino ya existe; no se sobrescribe.")
-        os.replace(work/root["name"],target)
+        os.replace(work/root_name,target)
         return {"message":"Copia descifrada exportada: "+str(target)}
     finally:
         if work.exists(): shutil.rmtree(work)
