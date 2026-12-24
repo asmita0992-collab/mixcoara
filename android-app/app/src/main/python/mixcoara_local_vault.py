@@ -11,6 +11,10 @@ import shutil
 import threading
 import time
 import uuid
+try:
+    import mixcoara_reporte_ops as _rep
+except Exception:  # el reporte nunca debe impedir la operación
+    _rep = None
 
 try:
     from Cryptodome.Cipher import AES
@@ -317,6 +321,12 @@ def _crypt_file(s, src, dst, ident, op, decrypt=False):
     finally:
         tmp.unlink(missing_ok=True)
 
+def _rep_item(op, estado, origen="", destino="", ident="", tam=0, msg=""):
+    r = op.get("_rep")
+    if r is not None:
+        try: r.item(estado, origen, destino, ident, tam, msg)
+        except Exception: pass
+
 def _import(s, source, parent, op, sources=None):
     raw_sources = list(sources) if sources else ([source] if source else [])
     if not raw_sources:
@@ -362,6 +372,7 @@ def _import(s, source, parent, op, sources=None):
             created.append(blob)
             if path.stat().st_size != n["size"]: raise VaultError("El origen cambió durante la importación.")
             op["files"]+=1
+            _rep_item(op,"OK",str(path),n["name"],n["id"],n["size"])
         _check(op); op["phase"]="Guardando índice cifrado"
         _save(s,nodes); s["nodes"]=nodes
         msg = (
@@ -423,6 +434,7 @@ def _export(s, ident, output, op):
                 _crypt_file(s,blob,dest,n["id"],op,True)
                 if dest.stat().st_size != n["size"]: raise VaultError("Tamaño descifrado no válido.")
                 op["files"]+=1
+                _rep_item(op,"OK",n["name"],str(target.parent/rel),n["id"],n["size"])
         _check(op)
         if target.exists(): raise VaultError("El destino ya existe; no se sobrescribe.")
         os.replace(work/root_name,target)
@@ -439,13 +451,27 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None):
     if sum(x["path"]==s["path"] for x in _sessions.values())>1:
         raise VaultError("Bloquea las otras sesiones de esta bóveda antes de modificarla.")
     s["busy"]=True; oid=_id()
-    op={"phase":"Preparando", "done":0,"total":0,"files":0,"current":"","start":time.monotonic(),"finished":False,"cancel":False,"error":"","result":{}}
+    op={"report_path":"","phase":"Preparando", "done":0,"total":0,"files":0,"current":"","start":time.monotonic(),"finished":False,"cancel":False,"error":"","result":{}}
     _ops[oid]=op
+    if _rep is not None:
+        try:
+            r=_rep.OperationReport("importacion" if kind=="import" else "exportacion","local",oid,
+                                   boveda=s["path"].name,destino=(output if kind=="export" else s["path"].name))
+            op["_rep"]=r; op["report_path"]=str(r.path or "")
+        except Exception: pass
     def run():
+        err=""
         try:
             op["result"]=_import(s,source,parent,op,sources=sources) if kind=="import" else _export(s,entry,output,op)
-        except Exception as e: op["error"]=str(e) or type(e).__name__
+        except Exception as e:
+            err=str(e) or type(e).__name__; op["error"]=err
         finally:
+            r=op.get("_rep")
+            if r is not None:
+                try:
+                    if err: r.item("ERROR","","","",0,err)
+                    r.cerrar("CANCELADO" if op["cancel"] else ("ERROR" if err else "COMPLETADO"),err)
+                except Exception: pass
             op["phase"]="Finalizado";s["busy"]=False;op["finished"]=True
     threading.Thread(target=run,daemon=True).start()
     return {"operation":oid}
@@ -453,7 +479,7 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None):
 def poll(oid):
     op=_ops.get(oid)
     if not op: raise VaultError("Operación no encontrada.")
-    return dict(op)
+    return {k: v for k, v in op.items() if not k.startswith("_")}
 
 def cancel(oid):
     if oid in _ops: _ops[oid]["cancel"]=True

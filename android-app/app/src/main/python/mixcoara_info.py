@@ -5,7 +5,7 @@ mixcoara_info.py - Versión, descripción de la app y registro de cambios.
 Para publicar una versión nueva: sube VERSION y agrega un bloque ARRIBA de CAMBIOS.
 """
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 DESCRIPCION = [
     ("¿Qué es Mixcoara?",
@@ -93,6 +93,18 @@ DESCRIPCION = [
 
 # El más reciente primero. Formato: (versión, fecha, [cambios])
 CAMBIOS = [
+    ("3.1.0", "2026-12-24", [
+        "Cada importación o exportación (bóveda local y WebDAV) genera un reporte TXT en "
+        "Descargas/Mixcoara/reportes/operaciones/ con el detalle de cada elemento, totales y duración, sin secretos.",
+        "Windows: la carpeta de Descargas ahora es la real del sistema (también si está redirigida a OneDrive) "
+        "y usa la misma estructura que Android: Descifrados, reportes y .temporales.",
+        "Windows: tras cada operación se muestra «Reporte guardado» con botón para abrirlo.",
+        "Windows: nuevo desbloqueo rápido opcional por bóveda (nube y local) con Windows Hello o PIN de la app "
+        "(6 a 12 dígitos, se borra tras 5 fallos), cifrado con AES-GCM + DPAPI e invalidado automáticamente al "
+        "cambiar contraseña o regenerar la clave de recuperación; la contraseña maestra siempre funciona.",
+        "Windows: nuevo instalador .exe con Inno Setup 6 (Mixcoara-Setup-X.Y.Z.exe) integrado en build_exe.ps1, "
+        "con información de versión en el ejecutable, firma opcional con signtool y conservación de datos al desinstalar.",
+    ]),
     ("3.0.0", "2026-12-24", [
         "Nueva aplicación de escritorio para Windows (Mixcoara.exe) con interfaz ligera en CustomTkinter "
         "que reutiliza directamente el mismo motor criptográfico Python de Android, garantizando "

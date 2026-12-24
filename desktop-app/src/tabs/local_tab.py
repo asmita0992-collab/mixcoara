@@ -9,7 +9,8 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 import customtkinter as ctk
 
-from .. import backend, paths
+from .. import backend, paths, quick_unlock
+from ..quick_unlock_ui import attempt_quick_unlock
 from ..widgets import (
     BaseModal,
     HeroCard,
@@ -436,7 +437,7 @@ class _LocalExportModal(BaseModal):
     ) -> None:
         super().__init__(master, app.theme, "Exportar copia descifrada", width=520, height=265)
         theme = app.theme
-        default_dir = str(paths.mixcoara_downloads_dir() / "Descifrados")
+        default_dir = str(paths.decrypted_dir())
 
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)
@@ -689,6 +690,23 @@ class LocalTab(ctk.CTkFrame):
         self._open_auth_modal(cleaned, creating=creating)
 
     def _open_auth_modal(self, base_path: str, creating: bool) -> None:
+        if not creating:
+            try:
+                vid = quick_unlock.local_vault_id(base_path)
+            except Exception:
+                vid = ""
+            if vid and quick_unlock.method_for(vid):
+                def _secret(master: str) -> None:
+                    self._quick_vid = vid
+                    self._do_open_or_create(base_path, master, False, "")
+
+                attempt_quick_unlock(
+                    self.app, vid, _secret, lambda: self._open_auth_modal_full(base_path, creating)
+                )
+                return
+        self._open_auth_modal_full(base_path, creating)
+
+    def _open_auth_modal_full(self, base_path: str, creating: bool) -> None:
         _LocalAuthModal(
             self.app,
             self.app,
@@ -723,6 +741,14 @@ class LocalTab(ctk.CTkFrame):
                 self._busy_local = False
                 self.app.set_busy(False)
                 self.app.set_status("")
+                qvid = getattr(self, "_quick_vid", "")
+                self._quick_vid = ""
+                if (not ok and qvid) or (ok and recovery):
+                    # Maestra liberada que falla, o recuperación: se invalida el desbloqueo rápido.
+                    try:
+                        quick_unlock.invalidate(qvid or quick_unlock.local_vault_id(target_path))
+                    except Exception:
+                        pass
                 if not ok:
                     MessageModal(
                         self.app,
@@ -1089,6 +1115,7 @@ class LocalTab(ctk.CTkFrame):
                         error=err or None,
                         success_msg=res_msg,
                         open_folder=open_folder if not err else None,
+                        report_path=str(data.get("report_path") or ""),
                     )
                 else:
                     self.app.after(180, lambda: self._poll_local_op(open_folder))
@@ -1102,6 +1129,7 @@ class LocalTab(ctk.CTkFrame):
         error: Optional[str] = None,
         success_msg: str = "",
         open_folder: Optional[str] = None,
+        report_path: str = "",
     ) -> None:
         self._active_op_id = ""
         self._busy_local = False
@@ -1111,14 +1139,20 @@ class LocalTab(ctk.CTkFrame):
             self._progress_modal.safe_close()
             self._progress_modal = None
         if error:
-            MessageModal(self.app, self.app.theme, "No se completó la operación", error, is_error=True)
+            extra = f"\n\nReporte guardado: {report_path}" if report_path else ""
+            MessageModal(
+                self.app, self.app.theme, "No se completó la operación", error + extra,
+                is_error=True, open_path=report_path or None,
+            )
         elif success_msg:
+            if report_path:
+                success_msg += f"\n\nReporte guardado: {report_path}"
             MessageModal(
                 self.app,
                 self.app.theme,
                 "Mixcoara Local",
                 success_msg,
-                open_path=open_folder,
+                open_path=open_folder or (report_path or None),
             )
         self._reload_entries()
 

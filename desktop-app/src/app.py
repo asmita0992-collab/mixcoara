@@ -616,10 +616,11 @@ class MixcoaraDesktopApp(ctk.CTk):
 
                 if p.get("terminado"):
                     err = p.get("error")
+                    rpath = str(p.get("report_path") or "")
                     if isinstance(err, str) and err.strip():
-                        self._finish_webdav_transfer(err, None, on_completed)
+                        self._finish_webdav_transfer(err, None, on_completed, rpath)
                     else:
-                        self._finish_webdav_transfer(None, p.get("resultado"), on_completed)
+                        self._finish_webdav_transfer(None, p.get("resultado"), on_completed, rpath)
                 else:
                     self.after(180, lambda: self._poll_webdav_op(op_id, on_completed, 0))
 
@@ -632,9 +633,9 @@ class MixcoaraDesktopApp(ctk.CTk):
         error: Optional[str],
         result: Any,
         on_completed: Callable[[Optional[dict]], None],
+        report_path: str = "",
     ) -> None:
         self._active_webdav_op_id = ""
-        self._closing = True
         set_prevent_sleep(False)
         self.set_status("")
         if self._webdav_progress_modal is not None:
@@ -642,9 +643,19 @@ class MixcoaraDesktopApp(ctk.CTk):
             self._webdav_progress_modal = None
 
         if error:
-            MessageModal(self, self.theme, "Operación interrumpida", error, is_error=True)
+            extra = f"\n\nReporte guardado: {report_path}" if report_path else ""
+            MessageModal(
+                self, self.theme, "Operación interrumpida", error + extra, is_error=True,
+                open_path=report_path or None,
+            )
         else:
             on_completed(result if isinstance(result, dict) else None)
+            if report_path:
+                MessageModal(
+                    self, self.theme, "Reporte guardado",
+                    f"Se guardó el reporte de la operación:\n{report_path}",
+                    open_path=report_path,
+                )
 
     # ------------------------------------------------------------------
     # Cierre seguro de la aplicación

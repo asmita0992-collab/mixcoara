@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 import customtkinter as ctk
 
-from .. import backend, paths
+from .. import backend, paths, quick_unlock
+from ..quick_unlock_ui import render_settings_card as render_quick_unlock_card
 from ..themes import THEMES, ThemePalette
 from ..widgets import (
     ConfirmModal,
@@ -27,6 +28,15 @@ from ..win_helpers import format_bytes, open_in_explorer
 
 if TYPE_CHECKING:
     from ..app import MixcoaraDesktopApp
+
+
+def _invalidate_quick(app) -> None:
+    """Cambiar la contraseña o la clave de recuperación invalida el desbloqueo rápido."""
+    try:
+        cfg = app.cloud_config
+        quick_unlock.invalidate(quick_unlock.cloud_vault_id(cfg.url, cfg.username, cfg.folder))
+    except Exception:
+        pass
 
 
 class SettingsTab(ctk.CTkFrame):
@@ -258,6 +268,9 @@ class SettingsTab(ctk.CTkFrame):
             command=self._clean_temps,
         ).pack(side="left", fill="x", expand=True, padx=(6, 0))
 
+        # --- Desbloqueo rápido (Windows Hello / PIN) ---
+        render_quick_unlock_card(body, self.app, self._render_subtab)
+
         # --- Bóvedas locales ---
         make_section_label(body, theme, "BÓVEDAS LOCALES").pack(fill="x", pady=(0, 6))
         loc_card = make_card(body, theme)
@@ -358,6 +371,7 @@ class SettingsTab(ctk.CTkFrame):
                 def _done() -> None:
                     self.app.set_status("")
                     if res.ok:
+                        _invalidate_quick(self.app)
                         cur_pw.clear()
                         new_pw.clear()
                         rep_pw.clear()
@@ -397,6 +411,7 @@ class SettingsTab(ctk.CTkFrame):
                 def _done() -> None:
                     self.app.set_status("")
                     if res.ok:
+                        _invalidate_quick(self.app)
                         rec_pw.clear()
                         new_key = (res.data or {}).get("recovery_key", "")
                         RecoveryKeyModal(

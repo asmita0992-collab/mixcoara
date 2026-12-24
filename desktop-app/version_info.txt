@@ -1,0 +1,34 @@
+# UTF-8
+# Información de versión de Mixcoara.exe (regenerada automáticamente por build_exe.ps1 desde mixcoara_info.VERSION)
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(3, 1, 0, 0),
+    prodvers=(3, 1, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '0C0A04B0',
+          [
+            StringStruct('CompanyName', 'Mixcoara'),
+            StringStruct('FileDescription', 'Mixcoara - Bóveda cifrada local y WebDAV'),
+            StringStruct('FileVersion', '3.1.0'),
+            StringStruct('InternalName', 'Mixcoara'),
+            StringStruct('LegalCopyright', 'Mixcoara'),
+            StringStruct('OriginalFilename', 'Mixcoara.exe'),
+            StringStruct('ProductName', 'Mixcoara'),
+            StringStruct('ProductVersion', '3.1.0')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [3082, 1200])])
+  ]
+)

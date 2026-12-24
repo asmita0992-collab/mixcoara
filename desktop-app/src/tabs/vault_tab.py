@@ -9,7 +9,8 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 import customtkinter as ctk
 
-from .. import backend, paths
+from .. import backend, paths, quick_unlock
+from ..quick_unlock_ui import attempt_quick_unlock
 from ..secure_store import VaultConfig
 from ..widgets import (
     BaseModal,
@@ -356,7 +357,7 @@ class _DownloadDestModal(BaseModal):
     ) -> None:
         super().__init__(master, app.theme, title, width=520, height=260)
         theme = app.theme
-        default_dir = str(paths.mixcoara_downloads_dir() / "Descifrados")
+        default_dir = str(paths.decrypted_dir())
 
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)
@@ -641,13 +642,18 @@ class VaultTab(ctk.CTkFrame):
         )
         pw_e.pack(fill="x", pady=(0, 14))
 
-        def _unlock() -> None:
-            phrase = pw_e.get()
+        quick_state = {"used": False}
+        _cfg = self.app.cloud_config
+        _vid = quick_unlock.cloud_vault_id(_cfg.url, _cfg.username, _cfg.folder)
+
+        def _unlock(phrase_override: Optional[str] = None) -> None:
+            phrase = phrase_override if isinstance(phrase_override, str) else pw_e.get()
             if not phrase:
                 MessageModal(
                     self.app, theme, "Falta la frase", "Escribe la frase de la bóveda.", is_error=True
                 )
                 return
+            quick_state["used"] = isinstance(phrase_override, str)
             self._busy_local = True
             self.app.set_status("Derivando llaves y abriendo bóveda…")
             unlock_btn.configure(state="disabled", text="Abriendo bóveda…")
@@ -658,6 +664,8 @@ class VaultTab(ctk.CTkFrame):
                 def _done() -> None:
                     self._busy_local = False
                     if not res.ok:
+                        if quick_state["used"]:
+                            quick_unlock.invalidate(_vid)
                         self.app.set_status("")
                         if unlock_btn.winfo_exists():
                             unlock_btn.configure(state="normal", text="Abrir bóveda")
@@ -682,6 +690,17 @@ class VaultTab(ctk.CTkFrame):
 
         unlock_btn = make_primary_button(form, theme, text="Abrir bóveda", command=_unlock)
         unlock_btn.pack(fill="x", pady=(0, 10))
+
+        _method = quick_unlock.method_for(_vid)
+        if _method:
+            make_secondary_button(
+                form,
+                theme,
+                text="Desbloqueo rápido (Windows Hello)" if _method == quick_unlock.METHOD_HELLO else "Desbloqueo rápido (PIN)",
+                command=lambda: attempt_quick_unlock(
+                    self.app, _vid, lambda s: _unlock(s), lambda: pw_e.entry.focus_set()
+                ),
+            ).pack(fill="x", pady=(0, 10))
 
         make_secondary_button(
             form, theme, text="← Editar conexión WebDAV", command=self.app.open_edit_connection

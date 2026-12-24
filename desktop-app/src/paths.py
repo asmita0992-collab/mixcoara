@@ -1,4 +1,4 @@
-"""Resolución de rutas en desarrollo y empaquetado con PyInstaller."""
+﻿"""Resolución de rutas en desarrollo y empaquetado con PyInstaller."""
 
 from __future__ import annotations
 
@@ -52,11 +52,42 @@ def private_dir() -> Path:
     return candidates[-1]
 
 
+def _known_downloads_dir() -> Path | None:
+    """Carpeta Descargas real del usuario (respeta redirecciones a OneDrive)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+        guid = _GUID(0x374DE290, 0x123F, 0x4565,
+                     (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+        ptr = ctypes.c_wchar_p()
+        res = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ptr))
+        if res != 0 or not ptr.value:
+            return None
+        value = ptr.value
+        ctypes.windll.ole32.CoTaskMemFree(ptr)
+        return Path(value)
+    except Exception:
+        return None
+
+
 def download_dir() -> Path:
     override = os.environ.get("MIXCOARA_DOWNLOAD_DIR")
     candidates = []
     if override:
         candidates.append(Path(override))
+    known = _known_downloads_dir()
+    if known:
+        candidates.append(known)
     candidates.append(Path.home() / "Downloads")
     candidates.append(bundle_root() / "Descargas")
     for dl in candidates:
@@ -76,6 +107,26 @@ def mixcoara_downloads_dir() -> Path:
         pass
     return d
 
+
+def _sub(name: str) -> Path:
+    d = mixcoara_downloads_dir() / name
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
+def decrypted_dir() -> Path:
+    return _sub("Descifrados")
+
+
+def reports_dir() -> Path:
+    return _sub("reportes")
+
+
+def temp_dir() -> Path:
+    return _sub(".temporales")
 
 def icon_image_path() -> Path:
     if is_frozen():

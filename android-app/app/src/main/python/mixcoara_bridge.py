@@ -17,6 +17,7 @@ import mixcoara_menu as menu
 import mixcoara_nube as nube
 import mixcoara_registro as registro
 import mixcoara_reporte as reporte
+import mixcoara_reporte_ops as reporte_ops
 import mixcoara_seguridad as seguridad
 
 _sesiones: Dict[str, Dict[str, Any]] = {}
@@ -38,11 +39,23 @@ class ProgresoOperacion(nube.Progreso):
         self.resultado: Any = None
         super().__init__()
         self.op_id = op_id
+        self.reporte = None
+        self._rep_hechos = 0
+        self.report_path = ""
 
     def refrescar(self, forzar: bool = False):
         if self.cancelado:
             raise OperacionCancelada("Operación cancelada por el usuario.")
         super().refrescar(forzar)
+        rep = getattr(self, "reporte", None)
+        if rep is not None:
+            try:
+                hechos = int(self.archivos_hechos)
+                while self._rep_hechos < hechos:
+                    self._rep_hechos += 1
+                    rep.item("OK", str(self.actual or ""), "", "", 0, "elemento completado")
+            except Exception:
+                pass
 
     def serializar(self) -> Dict[str, Any]:
         return {
@@ -67,6 +80,7 @@ class ProgresoOperacion(nube.Progreso):
             "terminado": bool(self.terminado),
             "error": self.error,
             "resultado": self.resultado,
+            "report_path": self.report_path,
         }
 
 
@@ -271,8 +285,14 @@ def cerrar_sesion(session_id: str) -> str:
     return _respuesta(True, "session_closed")
 
 
-def _ejecutar_en_fondo(op_id: str, tarea):
+def _ejecutar_en_fondo(op_id: str, tarea, tipo_reporte: str = "", boveda: str = "", destino: str = ""):
     prog = ProgresoOperacion(op_id)
+    if tipo_reporte:
+        try:
+            prog.reporte = reporte_ops.OperationReport(tipo_reporte, "webdav", op_id, boveda=boveda, destino=destino)
+            prog.report_path = str(prog.reporte.path or "")
+        except Exception:
+            prog.reporte = None
     op_tmp_dir = nube.directorio_temporal() / f"op_{op_id}"
     op_tmp_dir.mkdir(parents=True, exist_ok=True)
     with _op_lock:
@@ -289,6 +309,16 @@ def _ejecutar_en_fondo(op_id: str, tarea):
             prog.error = f"{type(ex).__name__}: {ex}"
             registro.error("operacion_fondo_fallo", op_id=op_id, exc=ex)
         finally:
+            if prog.reporte is not None:
+                try:
+                    if prog.error and not prog.cancelado:
+                        prog.reporte.item("ERROR", str(prog.actual or ""), "", "", 0, prog.error)
+                    prog.reporte.cerrar(
+                        "CANCELADO" if prog.cancelado else ("ERROR" if prog.error else "COMPLETADO"),
+                        prog.error or "",
+                    )
+                except Exception:
+                    pass
             cancelado_previo = prog.cancelado
             try:
                 prog.cancelado = False
@@ -338,7 +368,7 @@ def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id:
     def tarea(prog, op_tmp_dir: Path):
         return nube.subir_archivo(dav, llaves, ruta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir)
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", str(ruta.name))
 
 
 def subir_archivos(session_id: str, local_paths_json: str, verify: bool, target_dir_id: str, op_id: str) -> str:
@@ -351,7 +381,7 @@ def subir_archivos(session_id: str, local_paths_json: str, verify: bool, target_
     def tarea(prog, op_tmp_dir: Path):
         return nube.subir_archivos(dav, llaves, rutas, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir)
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", f"{len(rutas)} elemento(s)")
 
 
 def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str) -> str:
@@ -364,7 +394,7 @@ def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id:
     def tarea(prog, op_tmp_dir: Path):
         return nube.subir_carpeta(dav, llaves, carpeta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir)
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", str(carpeta.name))
 
 
 def descargar_seleccion(session_id: str, entries_json: str, output_dir: str, op_id: str) -> str:
@@ -387,7 +417,7 @@ def descargar_seleccion(session_id: str, entries_json: str, output_dir: str, op_
     def tarea(prog, op_tmp_dir: Path):
         return menu.descargar_entradas(dav, llaves, entradas, destino, prog=prog, tmp_dir=op_tmp_dir)
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "exportacion", "WebDAV", str(destino))
 
 
 def descargar_todo(session_id: str, output_dir: str, op_id: str) -> str:
@@ -399,7 +429,7 @@ def descargar_todo(session_id: str, output_dir: str, op_id: str) -> str:
     def tarea(prog, op_tmp_dir: Path):
         return menu.descargar_todo(dav, llaves, destino, prog=prog, tmp_dir=op_tmp_dir)
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "exportacion", "WebDAV", str(destino))
 
 
 def borrar_seleccion(session_id: str, entries_json: str) -> str:
