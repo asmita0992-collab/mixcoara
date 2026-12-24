@@ -341,6 +341,19 @@ def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id:
     return _ejecutar_en_fondo(op_id, tarea)
 
 
+def subir_archivos(session_id: str, local_paths_json: str, verify: bool, target_dir_id: str, op_id: str) -> str:
+    sesion = _sesion(session_id)
+    dav = sesion["dav"]
+    llaves = sesion["llaves"]
+    rutas = [Path(p) for p in json.loads(local_paths_json)]
+    uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+
+    def tarea(prog, op_tmp_dir: Path):
+        return nube.subir_archivos(dav, llaves, rutas, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir)
+
+    return _ejecutar_en_fondo(op_id, tarea)
+
+
 def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str) -> str:
     sesion = _sesion(session_id)
     dav = sesion["dav"]

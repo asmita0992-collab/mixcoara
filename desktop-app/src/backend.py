@@ -23,7 +23,7 @@ import mixcoara_info as info  # noqa: E402
 import mixcoara_local_vault as local_vault  # noqa: E402
 import mixcoara_nube as nube  # noqa: E402
 
-APP_VERSION: str = getattr(info, "VERSION", "2.7.0")
+APP_VERSION: str = getattr(info, "VERSION", "3.0.0")
 _CHANGELOG_HEADER_RE = re.compile(r"^\[\s*([^|\]]+?)\s*\|\s*([^\]]*?)\s*\]$")
 
 
@@ -110,6 +110,16 @@ def upload_file(
 ) -> BridgeResponse:
     return _parse_bridge(
         bridge.subir_archivo(session_id, local_path, verify, target_dir_id, op_id)
+    )
+
+
+def upload_files(
+    session_id: str, local_paths: List[str], verify: bool, target_dir_id: str, op_id: str
+) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.subir_archivos(
+            session_id, json.dumps(local_paths, ensure_ascii=False), verify, target_dir_id, op_id
+        )
     )
 
 

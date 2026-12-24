@@ -317,34 +317,41 @@ def _crypt_file(s, src, dst, ident, op, decrypt=False):
     finally:
         tmp.unlink(missing_ok=True)
 
-def _import(s, source, parent, op):
-    p = Path(source)
-    if p.is_symlink(): raise VaultError("No se importan enlaces simbólicos.")
-    source = p.resolve(strict=True)
+def _import(s, source, parent, op, sources=None):
+    raw_sources = list(sources) if sources else ([source] if source else [])
+    if not raw_sources:
+        raise VaultError("Selecciona al menos un archivo o carpeta para importar.")
     vault = s["path"]
-    if source == vault or source in vault.parents or vault in source.parents:
-        raise VaultError("El origen no puede contener la bóveda ni estar dentro de ella.")
+    resolved_sources = []
+    for raw in raw_sources:
+        p = Path(raw)
+        if p.is_symlink(): raise VaultError("No se importan enlaces simbólicos.")
+        resolved = p.resolve(strict=True)
+        if resolved == vault or resolved in vault.parents or vault in resolved.parents:
+            raise VaultError("El origen no puede contener la bóveda ni estar dentro de ella.")
+        resolved_sources.append(resolved)
     nodes = copy.deepcopy(s["nodes"])
     if parent and not any(n["id"] == parent and n["dir"] for n in nodes):
         raise VaultError("Carpeta de destino no válida.")
-    _phase(op, "Escaneando carpeta")
+    _phase(op, "Escaneando elementos" if len(resolved_sources) > 1 else "Escaneando carpeta")
     planned=[]
     def scan(path, parent_id):
         _check(op)
-        if path.is_symlink(): raise VaultError("Se detectó un enlace; no se importó la carpeta.")
+        if path.is_symlink(): raise VaultError("Se detectó un enlace; no se importó la selección.")
         name = _safe(path.name); ident = _id()
         if any(n["parent"] == parent_id and n["name"] == name for n in nodes):
-            raise VaultError("Ya existe un elemento con ese nombre. No se sobrescribe.")
+            raise VaultError(f"Ya existe un elemento llamado «{name}». No se sobrescribe.")
         if not path.is_dir() and not path.is_file(): raise VaultError("Tipo de archivo no admitido.")
         n={"id":ident,"parent":parent_id,"name":name,"dir":path.is_dir(),"size":0 if path.is_dir() else path.stat().st_size}
         nodes.append(n)
         if n["dir"]:
             for child in sorted(path.iterdir()): scan(child, ident)
         else: planned.append((path,n))
-    scan(source,parent)
+    for src_item in resolved_sources:
+        scan(src_item, parent)
     total=sum(n["size"] for _,n in planned)
     if shutil.disk_usage(vault).free < total + len(planned)*28 + 2*1024*1024:
-        raise VaultError("Espacio insuficiente para importar la carpeta.")
+        raise VaultError("Espacio insuficiente para importar la selección.")
     _phase(op,"Cifrando e importando",total)
     created=[]
     try:
@@ -357,7 +364,12 @@ def _import(s, source, parent, op):
             op["files"]+=1
         _check(op); op["phase"]="Guardando índice cifrado"
         _save(s,nodes); s["nodes"]=nodes
-        return {"message":"Importación terminada. Los originales se conservaron.","files":len(planned)}
+        msg = (
+            f"Importación terminada ({len(planned)} archivos). Los originales se conservaron."
+            if len(planned) != 1
+            else "Importación terminada. Los originales se conservaron."
+        )
+        return {"message": msg, "files": len(planned)}
     except BaseException:
         for blob in created: blob.unlink(missing_ok=True)
         raise
@@ -418,7 +430,7 @@ def _export(s, ident, output, op):
     finally:
         if work.exists(): shutil.rmtree(work)
 
-def start(sid, kind, source="", parent="", entry="", output=""):
+def start(sid, kind, source="", parent="", entry="", output="", sources=None):
     s=_session(sid)
     if kind not in ("import","export"): raise VaultError("Operación no válida.")
     if any(x["path"]==s["path"] and x["busy"] for x in _sessions.values()):
@@ -431,7 +443,7 @@ def start(sid, kind, source="", parent="", entry="", output=""):
     _ops[oid]=op
     def run():
         try:
-            op["result"]=_import(s,source,parent,op) if kind=="import" else _export(s,entry,output,op)
+            op["result"]=_import(s,source,parent,op,sources=sources) if kind=="import" else _export(s,entry,output,op)
         except Exception as e: op["error"]=str(e) or type(e).__name__
         finally:
             op["phase"]="Finalizado";s["busy"]=False;op["finished"]=True

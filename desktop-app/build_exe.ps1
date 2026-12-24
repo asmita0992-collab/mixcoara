@@ -2,12 +2,13 @@
 $ErrorActionPreference = "Stop"
 
 $DesktopDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $DesktopDir
 $VenvPython = Join-Path $DesktopDir ".venv\Scripts\python.exe"
 
 if (-not (Test-Path $VenvPython)) {
     Write-Host "Creando entorno virtual en desktop-app\.venv..."
     python -m venv (Join-Path $DesktopDir ".venv")
-    & $VenvPython -m pip install -r (Join-Path $DesktopDir "requirements.txt")
+    & $VenvPython -m pip install -r (Join-Path $RepoRoot "requisitos.txt")
 }
 
 Write-Host "Generando mixcoara.ico..."

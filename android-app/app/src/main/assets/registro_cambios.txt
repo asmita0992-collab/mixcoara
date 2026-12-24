@@ -3,6 +3,16 @@
 # Formato de cabecera: [Versión | Fecha]
 # Formato de cada cambio: - Descripción del cambio
 
+[3.0.0 | 2026-12-24]
+- Nueva aplicación de escritorio para Windows (Mixcoara.exe) con interfaz ligera en CustomTkinter que reutiliza directamente el mismo motor criptográfico Python de Android, garantizando compatibilidad total con bóvedas WebDAV, bóvedas locales (MIXCOARA-DIRECTORY-1) y archivos .mixcoara.
+- Paridad completa de las 5 pestañas en Windows: Bóveda (WebDAV), Local, Configuración, Bitácora y Acerca de, además de la pantalla de Inicio para elegir entre modo local sin conexión o conexión a la nube.
+- Los 8 temas visuales oficiales (Mixcoara, Mixco noche, Mixco día, Mixco oscuridad, Mixco esmeralda, Mixco ámbar, Mixco violeta y Mixco grafito) disponibles en Windows con cambio instantáneo y guardado automático.
+- Credenciales WebDAV en Windows cifradas con Windows DPAPI (CryptProtectData) ligadas al perfil local del usuario, y opción para evitar la suspensión del equipo durante transferencias largas mediante SetThreadExecutionState.
+- Ajustes de compatibilidad en el núcleo compartido para Windows: detección real de plataforma en es_android() y sanitización automática de caracteres y nombres reservados inválidos de Windows al descargar o exportar archivos creados desde Android.
+- Empaquetado portable con PyInstaller (Mixcoara.spec y build_exe.ps1) con ícono oficial, recursos integrados y entorno virtual aislado.
+- Importación y subida de varios archivos a la vez en Windows, además de las opciones de un solo archivo o carpeta completa, tanto en bóvedas locales (MIXCOARA-DIRECTORY-1) como en la bóveda WebDAV (con validación GCM opcional, detección de nombres duplicados y soporte para añadir archivos desde distintas carpetas).
+- Corrección en Windows tras finalizar transferencias WebDAV para refrescar correctamente la interfaz y permitir operaciones consecutivas.
+
 [2.7.0 | 2026-11-19]
 - Nuevo reporte de bóveda exportable a .txt desde Configuración → Bóveda en la nube: incluye el árbol de carpetas y una tabla UUID → ruta lógica de todo lo que hay en la nube, para recordar dónde estaba cada archivo aunque sus nombres estén cifrados. Se guarda en Descargas/Mixcoara/reportes/.
 - Reporte incremental durante las subidas: cada archivo subido (suelto o dentro de una carpeta) queda anotado automáticamente en Descargas/Mixcoara/reportes/boveda_ultimo.txt.

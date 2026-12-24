@@ -1351,6 +1351,222 @@ def subir_archivo(dav: ClienteWebDAV, llaves: Llaves, ruta: Path,
     return res
 
 
+def subir_archivos(dav: ClienteWebDAV, llaves: Llaves, rutas: List[Path],
+                   verificar: bool = False, prog: Optional[Progreso] = None,
+                   uuid_dir: Optional[str] = None,
+                   tmp_dir: Optional[Path] = None) -> dict:
+    """Sube VARIOS archivos sueltos a la carpeta indicada usando multipart en RAM."""
+    prog = prog or Progreso()
+    t0_prep = time.monotonic()
+    if not rutas:
+        raise ErrorBoveda("Selecciona al menos un archivo para subir.")
+
+    destino_dir = uuid_dir or llaves.root_uuid
+    tmp_dir = tmp_dir or directorio_temporal()
+
+    validadas: List[tuple[Path, int]] = []
+    total_estimado = 0
+    for ruta in rutas:
+        if not ruta.is_file():
+            raise ErrorBoveda(f"No es un archivo válido: {ruta}")
+        tam = _tam_seguro(ruta)
+        partes_estimadas = max(1, (tam + TAM_PARTE_BYTES - 1) // TAM_PARTE_BYTES)
+        total_estimado += tam + partes_estimadas * (GCM_NONCE_SIZE + GCM_TAG_SIZE)
+        validadas.append((ruta, tam))
+
+    dt_init = time.monotonic() - t0_prep
+    prog.iniciar("Subiendo archivos", len(validadas), 0, total_estimado)
+    prog.sumar_preparacion(dt_init)
+
+    res = {
+        "ok": 0,
+        "carpetas": 0,
+        "verificados": 0,
+        "fallidos": [],
+        "segundos_validacion": 0.0,
+        "segundos_preparacion": 0.0,
+        "segundos_subida_red": 0.0,
+    }
+    t_prep_total = dt_init
+    t_red_total = 0.0
+
+    for ruta, tam_archivo in validadas:
+        prog.refrescar(True)
+        nombre_cif = cifrar_nombre(ruta.name, llaves.siv, destino_dir)
+        if dav.existe(f"d/{destino_dir}/{nombre_cif}"):
+            res["fallidos"].append((str(ruta), f"Ya existe '{ruta.name}' en la carpeta de destino."))
+            prog.archivo_listo()
+            prog.refrescar(True)
+            continue
+
+        id_arch = str(uuid.uuid4())
+        motivo = None
+        subido_ok = False
+        t_prep_arch = 0.0
+        t_red_arch = 0.0
+        reg.info("subida_archivo_inicio", archivo=ruta, bytes=tam_archivo, id=id_arch, verificar=verificar)
+
+        try:
+            prog.poner("preparando y cifrando", ruta.name)
+            t0_mk = time.monotonic()
+            if not dav.mkcol(f"d/{id_arch}") or not dav.put_bytes(f"d/{id_arch}/dir.c9r", (id_arch + "\n").encode()):
+                motivo = "falló la creación de carpeta de archivo" + _detalle(dav)
+                dav.borrar(f"d/{id_arch}")
+            else:
+                dt_mk = time.monotonic() - t0_mk
+                t_prep_arch += dt_mk
+                prog.sumar_preparacion(dt_mk)
+
+                hubo_error = []
+                _lock_partes = threading.Lock()
+
+                def procesar_parte(indice: int, datos: bytes):
+                    nonlocal t_prep_arch, t_red_arch
+                    if hubo_error:
+                        return
+                    try:
+                        t0_cif = time.monotonic()
+                        prog.poner("cifrando parte", ruta.name)
+                        aad = f"{id_arch}:{indice}".encode("utf-8")
+                        nonce = get_random_bytes(GCM_NONCE_SIZE)
+                        c = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce)
+                        c.update(aad)
+                        ct, tag = c.encrypt_and_digest(datos)
+                        blob = nonce + ct + tag
+                        dt_cif = time.monotonic() - t0_cif
+                        with _lock_partes:
+                            t_prep_arch += dt_cif
+                        prog.sumar_preparacion(dt_cif)
+
+                        prog.poner("subiendo a la nube", ruta.name)
+                        rel_part = f"d/{id_arch}/{indice:04d}.part"
+                        stream = io.BytesIO(blob)
+                        ok_part, dt_red = dav.put_stream(rel_part, stream, len(blob), prog)
+                        with _lock_partes:
+                            t_red_arch += dt_red
+                        if not ok_part:
+                            with _lock_partes:
+                                hubo_error.append(f"falló la subida de la parte {indice}")
+                    except Exception as ex:
+                        with _lock_partes:
+                            hubo_error.append(f"error cifrando parte {indice}: {ex}")
+
+                with open(ruta, "rb") as f:
+                    with ThreadPoolExecutor(max_workers=3) as exec_partes:
+                        futures_partes = []
+                        indice = 0
+                        while True:
+                            if hubo_error:
+                                break
+                            t0_read = time.monotonic()
+                            bloque = f.read(TAM_PARTE_BYTES)
+                            dt_read = time.monotonic() - t0_read
+                            with _lock_partes:
+                                t_prep_arch += dt_read
+                            prog.sumar_preparacion(dt_read)
+                            if not bloque and indice > 0:
+                                break
+                            futures_partes.append(exec_partes.submit(procesar_parte, indice, bloque))
+                            indice += 1
+                            if not bloque:
+                                break
+                        for fut in futures_partes:
+                            fut.result()
+
+                if hubo_error:
+                    motivo = hubo_error[0]
+                    dav.borrar(f"d/{id_arch}")
+                else:
+                    if verificar:
+                        t_validacion = time.monotonic()
+                        prog.poner("validando partes", ruta.name)
+                        error_verif = False
+                        for idx in range(indice):
+                            rel_part = f"d/{id_arch}/{idx:04d}.part"
+                            bajado = tmp_dir / f"v_{id_arch}_{idx}.part"
+                            if not dav.get_a_archivo(rel_part, bajado, None):
+                                motivo = f"no se pudo descargar para verificar la parte {idx}"
+                                error_verif = True
+                                break
+                            try:
+                                tam_parte = bajado.stat().st_size
+                                with open(bajado, "rb") as fi:
+                                    nonce = fi.read(GCM_NONCE_SIZE)
+                                    fi.seek(tam_parte - GCM_TAG_SIZE)
+                                    tag = fi.read(GCM_TAG_SIZE)
+                                    fi.seek(GCM_NONCE_SIZE)
+                                    ct = fi.read(tam_parte - GCM_NONCE_SIZE - GCM_TAG_SIZE)
+                                aad = f"{id_arch}:{idx}".encode("utf-8")
+                                c = AES.new(llaves.gcm, AES.MODE_GCM, nonce=nonce)
+                                c.update(aad)
+                                c.decrypt_and_verify(ct, tag)
+                            except Exception:
+                                motivo = f"la verificación GCM falló en parte {idx}"
+                                error_verif = True
+                                break
+                            finally:
+                                bajado.unlink(missing_ok=True)
+
+                        if error_verif:
+                            dav.borrar(f"d/{id_arch}")
+                        else:
+                            dt_val = time.monotonic() - t_validacion
+                            res["verificados"] += 1
+                            res["segundos_validacion"] += dt_val
+                            with prog._tiempo_lock:
+                                prog.segundos_validacion += dt_val
+
+                    if not motivo:
+                        t0_reg = time.monotonic()
+                        ok_reg = dav.put_bytes(f"d/{destino_dir}/{nombre_cif}", (id_arch + "\n").encode())
+                        dt_reg = time.monotonic() - t0_reg
+                        t_red_arch += dt_reg
+                        if not ok_reg:
+                            motivo = "no se pudo registrar el nombre" + _detalle(dav)
+                            dav.borrar(f"d/{id_arch}")
+                        else:
+                            res["ok"] += 1
+                            subido_ok = True
+        finally:
+            t_prep_total += t_prep_arch
+            t_red_total += t_red_arch
+            if motivo:
+                res["fallidos"].append((str(ruta), motivo))
+                reg.error("subida_archivo_fallo", archivo=ruta, motivo=motivo, id=id_arch,
+                          tam=tam_archivo, verificar=verificar,
+                          segundos_preparacion_cifrado=round(t_prep_arch, 2),
+                          segundos_subida_exclusiva=round(t_red_arch, 2))
+            elif subido_ok:
+                reg.info("subida_archivo_ok", archivo=ruta, bytes=tam_archivo, id=id_arch,
+                         verificado=verificar,
+                         segundos_preparacion_cifrado=round(t_prep_arch, 2),
+                         segundos_subida_exclusiva=round(t_red_arch, 2))
+                try:
+                    import mixcoara_reporte as _rep
+                    _rep.anotar_en_reporte(ruta, id_arch, "file", tam_archivo)
+                except Exception:
+                    pass
+            else:
+                dav.borrar(f"d/{id_arch}")
+                reg.aviso("subida_archivo_interrumpida", archivo=ruta, id=id_arch,
+                          segundos_preparacion_cifrado=round(t_prep_arch, 2),
+                          segundos_subida_exclusiva=round(t_red_arch, 2))
+            prog.archivo_listo()
+            prog.refrescar(True)
+
+    prog.poner("", "")
+    prog.refrescar(True)
+    res["segundos_preparacion"] = round(t_prep_total, 2)
+    res["segundos_subida_red"] = round(t_red_total, 2)
+    res["bytes"] = prog.bytes_hechos
+    t_subida_exclusiva = prog.transcurrido_subida()
+    if t_subida_exclusiva <= 0:
+        t_subida_exclusiva = t_red_total
+    res["segundos"] = max(0.001, t_subida_exclusiva)
+    res["vel_media"] = res["bytes"] / res["segundos"]
+    return res
+
+
 # ===========================================================================
 # Cifrado local portátil
 # ===========================================================================

@@ -17,3 +17,7 @@ desktop-app/dist/
 desktop-app/**/__pycache__/
 *.pyc
 *.exe
+
+#generales
+.temporales/
+reportes/

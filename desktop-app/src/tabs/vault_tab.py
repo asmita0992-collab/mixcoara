@@ -149,6 +149,202 @@ class _UploadModal(BaseModal):
         ).pack(side="right")
 
 
+class _MultiUploadModal(BaseModal):
+    def __init__(
+        self,
+        master,
+        app: "MixcoaraDesktopApp",
+        on_submit: Callable[[List[str], bool], None],
+    ) -> None:
+        title = "Subir varios archivos a la bóveda"
+        super().__init__(master, app.theme, title, width=560, height=485)
+        theme = app.theme
+        self._selected: List[str] = []
+
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box, text=title, text_color=theme.primary, font=font_title(17, bold=True), anchor="w"
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            box,
+            text="Cifra y sube varios archivos a la carpeta actual de la bóveda (puedes añadir desde distintas carpetas).",
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            justify="left",
+            wraplength=510,
+        ).pack(fill="x", pady=(4, 12))
+
+        actions = ctk.CTkFrame(box, fg_color="transparent")
+        actions.pack(fill="x", pady=(0, 8))
+
+        def _browse() -> None:
+            picked = filedialog.askopenfilenames(parent=self, title="Seleccionar archivos")
+            if not picked:
+                return
+            existing = {str(Path(p)) for p in self._selected}
+            for item in picked:
+                norm = str(Path(item))
+                if norm not in existing:
+                    self._selected.append(norm)
+                    existing.add(norm)
+            _render_list()
+
+        def _clear() -> None:
+            self._selected.clear()
+            _render_list()
+
+        make_secondary_button(
+            actions, theme, text="Seleccionar archivos…", width=175, height=36, command=_browse
+        ).pack(side="left")
+        make_secondary_button(
+            actions, theme, text="Limpiar lista", width=110, height=36, command=_clear
+        ).pack(side="left", padx=(8, 0))
+
+        summary_lbl = ctk.CTkLabel(
+            actions,
+            text="0 archivos",
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="e",
+        )
+        summary_lbl.pack(side="right", fill="x", expand=True)
+
+        list_card = make_card(box, theme, alt=True)
+        list_card.pack(fill="both", expand=True, pady=(0, 10))
+        list_scroll = make_scrollable(list_card, theme)
+        list_scroll.pack(fill="both", expand=True, padx=6, pady=6)
+
+        def _remove_idx(idx: int) -> None:
+            if 0 <= idx < len(self._selected):
+                self._selected.pop(idx)
+                _render_list()
+
+        def _render_list() -> None:
+            for child in list_scroll.winfo_children():
+                child.destroy()
+            total_bytes = 0
+            if not self._selected:
+                ctk.CTkLabel(
+                    list_scroll,
+                    text="Ningún archivo seleccionado todavía.\nPulsa «Seleccionar archivos…» para elegir varios a la vez.",
+                    text_color=theme.on_surface_variant,
+                    font=font_small(12),
+                    justify="center",
+                ).pack(pady=46)
+                summary_lbl.configure(text="0 archivos")
+                return
+            for idx, fpath in enumerate(self._selected):
+                p = Path(fpath)
+                try:
+                    sz = p.stat().st_size if p.is_file() else 0
+                except OSError:
+                    sz = 0
+                total_bytes += sz
+                row_card = make_card(list_scroll, theme)
+                row_card.pack(fill="x", pady=3, padx=2)
+                r = ctk.CTkFrame(row_card, fg_color="transparent")
+                r.pack(fill="x", padx=10, pady=6)
+
+                info = ctk.CTkFrame(r, fg_color="transparent")
+                info.pack(side="left", fill="x", expand=True)
+                ctk.CTkLabel(
+                    info,
+                    text=p.name,
+                    text_color=theme.on_surface,
+                    font=font_body(12, bold=True),
+                    anchor="w",
+                ).pack(fill="x")
+                ctk.CTkLabel(
+                    info,
+                    text=f"{format_bytes(sz)} · {p.parent}",
+                    text_color=theme.on_surface_variant,
+                    font=font_small(10),
+                    anchor="w",
+                ).pack(fill="x")
+
+                make_secondary_button(
+                    r,
+                    theme,
+                    text="✕",
+                    width=30,
+                    height=28,
+                    command=lambda i=idx: _remove_idx(i),
+                ).pack(side="right", padx=(8, 0))
+
+            summary_lbl.configure(
+                text=f"{len(self._selected)} archivo(s) · {format_bytes(total_bytes)}"
+            )
+
+        _render_list()
+
+        verify_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            box,
+            text="Validar por separado después de subir (descargar y verificar GCM)",
+            variable=verify_var,
+            text_color=theme.on_surface,
+            fg_color=theme.primary,
+            hover_color=theme.primary_hover,
+            checkmark_color=theme.on_primary,
+            border_color=theme.border_color,
+            font=font_body(12),
+        ).pack(anchor="w", pady=(2, 12))
+
+        btn_row = ctk.CTkFrame(box, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x")
+
+        def _go() -> None:
+            if not self._selected:
+                MessageModal(
+                    self,
+                    theme,
+                    "Sin archivos",
+                    "Selecciona al menos un archivo para subir.",
+                    is_error=True,
+                )
+                return
+            valid: List[str] = []
+            seen_names: set[str] = set()
+            for raw in self._selected:
+                p = Path(raw)
+                if not p.is_file():
+                    MessageModal(
+                        self,
+                        theme,
+                        "Archivo no válido",
+                        f"El archivo ya no existe o no es válido:\n{raw}",
+                        is_error=True,
+                    )
+                    return
+                if p.name in seen_names:
+                    MessageModal(
+                        self,
+                        theme,
+                        "Nombres duplicados",
+                        f"Hay más de un archivo llamado «{p.name}». Quita el duplicado o súbelo en otra carpeta.",
+                        is_error=True,
+                    )
+                    return
+                seen_names.add(p.name)
+                valid.append(str(p))
+            self.destroy()
+            on_submit(valid, bool(verify_var.get()))
+
+        make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+        make_primary_button(
+            btn_row,
+            theme,
+            text="Subir archivos",
+            width=160,
+            command=_go,
+        ).pack(side="right")
+
+
 class _DownloadDestModal(BaseModal):
     def __init__(
         self,
@@ -782,7 +978,7 @@ class VaultTab(ctk.CTkFrame):
                         bc_row, text=" / ", text_color=theme.on_surface_variant, font=font_small(12)
                     ).pack(side="left")
 
-        # Botones Subir archivo / Subir carpeta
+        # Botones Subir archivo / Subir varios archivos / Subir carpeta
         up_row = ctk.CTkFrame(body, fg_color="transparent")
         up_row.pack(fill="x", pady=(0, 12))
         make_primary_button(
@@ -792,6 +988,14 @@ class VaultTab(ctk.CTkFrame):
             command=lambda: self._open_upload(is_folder=False),
             state="disabled" if self._busy_local else "normal",
         ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        make_secondary_button(
+            up_row,
+            theme,
+            text="Subir varios archivos",
+            height=40,
+            command=self._open_upload_multiple,
+            state="disabled" if self._busy_local else "normal",
+        ).pack(side="left", fill="x", expand=True, padx=6)
         make_secondary_button(
             up_row,
             theme,
@@ -1047,13 +1251,40 @@ class VaultTab(ctk.CTkFrame):
 
         _UploadModal(self.app, self.app, is_folder=is_folder, on_submit=_start)
 
-    def _show_upload_summary(self, res: Optional[dict], is_folder: bool) -> None:
+    def _open_upload_multiple(self) -> None:
+        sid = self.app.cloud_session_id
+        if not sid:
+            return
+        target_dir = self._current_dir_id()
+
+        def _start(local_paths: List[str], verify: bool) -> None:
+            self.app.run_webdav_transfer(
+                title=f"Subiendo {len(local_paths)} archivo(s)",
+                launch_fn=lambda op_id: backend.upload_files(
+                    sid, local_paths, verify, target_dir, op_id
+                ),
+                on_completed=lambda res: self._show_upload_summary(
+                    res, is_folder=False, is_multiple=True
+                ),
+            )
+
+        _MultiUploadModal(self.app, self.app, on_submit=_start)
+
+    def _show_upload_summary(
+        self, res: Optional[dict], is_folder: bool, is_multiple: bool = False
+    ) -> None:
         r = res or {}
+        if is_folder:
+            title = "Subida de carpeta completada"
+        elif is_multiple:
+            title = "Subida de archivos completada"
+        else:
+            title = "Subida de archivo completada"
         SummaryModal(
             self.app,
             self.app.theme,
-            title="Subida de carpeta completada" if is_folder else "Subida de archivo completada",
-            files_count=int(r.get("ok") or (0 if is_folder else 1)),
+            title=title,
+            files_count=int(r.get("ok") or (0 if (is_folder or is_multiple) else 1)),
             folders_count=int(r.get("carpetas") or 0),
             bytes_count=int(r.get("bytes") or 0),
             elapsed_sec=float(r.get("segundos") or 0.0),
