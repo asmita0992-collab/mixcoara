@@ -606,6 +606,7 @@ class ProgressModal(BaseModal):
             font=font_small(11),
             anchor="w",
             justify="left",
+            wraplength=450,
         )
         self.stats_lbl.pack(fill="x", pady=(4, 0))
 
@@ -616,6 +617,8 @@ class ProgressModal(BaseModal):
                 text_color=theme.on_surface_variant,
                 font=font_small(11),
                 anchor="w",
+                justify="left",
+                wraplength=450,
             ).pack(fill="x", pady=(4, 0))
 
         self.cancel_btn = make_danger_button(
@@ -678,12 +681,18 @@ class ProgressModal(BaseModal):
     def update_local(self, p: dict) -> None:
         phase = p.get("phase") or "Procesando bóveda local"
         current = p.get("current") or ""
+        stage = p.get("stage") or ""
         done = int(p.get("done") or 0)
         total = int(p.get("total") or 0)
         files = int(p.get("files") or 0)
+        files_total = int(p.get("files_total") or 0)
+        speed = float(p.get("speed") or 0.0)
+        eta = p.get("eta")
+        elapsed = float(p.get("elapsed") or 0.0)
 
         self.phase_lbl.configure(text=phase)
         self.item_lbl.configure(text=current or "Procesando…")
+        self.stage_lbl.configure(text=f"Etapa: {stage}" if stage else "")
 
         if total > 0:
             frac = max(0.0, min(1.0, done / total))
@@ -702,7 +711,18 @@ class ProgressModal(BaseModal):
                 self._indeterminate = True
             self.pct_lbl.configure(text="Calculando…")
 
-        self.stats_lbl.configure(text=f"Archivos procesados: {files}" if files else "")
+        parts: List[str] = []
+        if speed > 0:
+            parts.append(f"Velocidad: {format_bytes(speed)}/s")
+        if eta is not None and eta > 0:
+            parts.append(f"Faltan: {format_seconds(eta)}")
+        if files_total > 0:
+            parts.append(f"Archivos: {files}/{files_total}")
+        elif files > 0:
+            parts.append(f"Archivos procesados: {files}")
+        if elapsed > 0:
+            parts.append(f"Tiempo: {format_seconds(elapsed)}")
+        self.stats_lbl.configure(text="  |  ".join(parts))
 
     def safe_close(self) -> None:
         try:

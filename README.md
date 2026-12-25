@@ -91,5 +91,6 @@ powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 - Soporte completo en listado, descarga, restauración y reportes WebDAV para archivos `local.gcm`, además de mostrar el resumen de elementos omitidos.
 - Salidas por defecto en la carpeta real de Descargas del usuario (incluyendo redirecciones a OneDrive): `Descargas\Mixcoara\{Descifrados, reportes, .temporales}`.
 - Cambio de directorio de bóvedas cifradas sin volver a cifrar los archivos (Windows y Android, local y WebDAV) desde Configuración, con soporte de rutas anidadas en WebDAV (`MOVE` / respaldo `COPY`+`DELETE`) y traslado instantáneo o verificado entre unidades en bóvedas locales.
+- Windows: ventana modal de progreso en vivo al mover una bóveda local (sin recifrar) y telemetría ampliada en operaciones locales (etapa, archivo actual, porcentaje, bytes, velocidad, ETA, tiempo transcurrido y cancelación segura).
 
 ![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/asmita0992-collab/mixcoara?utm_source=oss&utm_medium=github&utm_campaign=asmita0992-collab%2Fmixcoara&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)

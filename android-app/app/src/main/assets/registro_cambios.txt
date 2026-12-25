@@ -10,6 +10,7 @@
 - Soporte en listado, descarga, restauración y reportes de WebDAV para archivos integrados desde bóvedas locales (local.gcm), y resumen visible de elementos omitidos tras cada subida o envío.
 - Windows: corregido bloqueo de la interfaz al abrir el diálogo de elementos ya existentes en cargas locales y WebDAV (ventana oculta con grab_set activo por doble llamada a resizable() en CustomTkinter), y corregida la verificación GCM post-subida de archivo individual.
 - Cambio de directorio de bóveda cifrada sin volver a cifrar los archivos (Windows y Android, local y WebDAV): desde Configuración se puede mover o renombrar la carpeta raíz de una bóveda local abierta (instantáneo en la misma unidad o traslado verificado entre unidades) y cambiar el directorio raíz de la bóveda en WebDAV mediante MOVE en el servidor (con respaldo COPY+DELETE y soporte para rutas anidadas), actualizando automáticamente la configuración guardada y los recientes.
+- Windows: ventana modal de progreso en vivo al mover una bóveda local (sin recifrar) y telemetría ampliada en operaciones locales, mostrando etapa actual, archivo en curso, porcentaje, bytes copiados/totales, velocidad, tiempo restante estimado (ETA), tiempo transcurrido y cancelación segura.
 
 [3.1.0 | 24-12-2026]
 - Administrador de archivos integrado en bóvedas locales y WebDAV (Windows y Android): creación de carpetas nuevas, renombrado, movimiento instantáneo entre carpetas (sin recifrar ni volver a subir) y borrado de elementos también en bóvedas locales.

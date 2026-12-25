@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 from tkinter import filedialog
-from typing import Callable, TYPE_CHECKING
+from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
 
 import customtkinter as ctk
 
@@ -18,6 +18,7 @@ from ..widgets import (
     HeroCard,
     MessageModal,
     PasswordEntry,
+    ProgressModal,
     RecoveryKeyModal,
     TextPromptModal,
     font_body,
@@ -30,7 +31,7 @@ from ..widgets import (
     make_secondary_button,
     make_section_label,
 )
-from ..win_helpers import format_bytes, open_in_explorer
+from ..win_helpers import format_bytes, open_in_explorer, set_prevent_sleep
 
 if TYPE_CHECKING:
     from ..app import MixcoaraDesktopApp
@@ -188,6 +189,8 @@ class SettingsTab(ctk.CTkFrame):
         self._subtab = getattr(app, "settings_subtab", "config")
         self._show_passphrase_opts = False
         self._holder: ctk.CTkFrame | None = None
+        self._relocate_op_id: str = ""
+        self._relocate_modal: Optional[ProgressModal] = None
         self._build()
 
     def _build(self) -> None:
@@ -786,56 +789,139 @@ class SettingsTab(ctk.CTkFrame):
 
         def _on_submit(parent_dir: str, folder_name: str) -> None:
             self.app.set_busy(True)
+            if self.app.prevent_sleep:
+                set_prevent_sleep(True)
             if self._move_local_btn.winfo_exists():
                 self._move_local_btn.configure(state="disabled", text="Moviendo bóveda local…")
             self.app.set_status("Moviendo directorio de la bóveda local (sin recifrar)…")
+            self._relocate_modal = ProgressModal(
+                self.app,
+                self.app.theme,
+                title="Moviendo bóveda local…",
+                on_cancel=self._cancel_relocate_local_op,
+                note="Los archivos no se vuelven a cifrar. Si cancelas durante la copia, la bóveda original permanece intacta.",
+            )
 
-            def _worker() -> None:
+            def _launch() -> None:
                 ok, data, msg = backend.local_dispatch(
-                    "relocate",
-                    {"sid": sid, "new_parent": parent_dir, "new_name": folder_name},
+                    "start",
+                    {
+                        "sid": sid,
+                        "kind": "relocate",
+                        "new_parent": parent_dir,
+                        "new_name": folder_name,
+                    },
                 )
 
-                def _done() -> None:
-                    self.app.set_busy(False)
-                    self.app.set_status("")
-                    if ok:
-                        old_path = str(data.get("old_path") or current_path)
-                        new_path = str(data.get("path") or "")
-                        self.app.local_path = new_path
-                        if old_path:
-                            self.app.store.remove_recent_local_vault(old_path)
-                        if new_path:
-                            self.app.store.add_recent_local_vault(new_path)
-                        self._render_subtab()
-                        MessageModal(
-                            self.app,
-                            self.app.theme,
-                            title="Directorio local actualizado",
-                            message=(
-                                f"La bóveda local se movió sin recifrar los archivos a:\n{new_path}"
-                            ),
-                            open_path=new_path,
+                def _after_launch() -> None:
+                    if not ok:
+                        self._finish_relocate_local_op(
+                            error=msg, current_path=current_path
                         )
-                    else:
-                        if self._move_local_btn.winfo_exists():
-                            self._move_local_btn.configure(
-                                state="normal",
-                                text="Cambiar directorio de bóveda local (sin recifrar)",
-                            )
-                        MessageModal(
-                            self.app,
-                            self.app.theme,
-                            title="No se pudo mover la bóveda local",
-                            message=msg,
-                            is_error=True,
-                        )
+                        return
+                    self._relocate_op_id = str(data.get("operation") or "")
+                    self.app.after(
+                        180, lambda: self._poll_relocate_local_op(current_path)
+                    )
 
-                self.app.run_on_ui(_done)
+                self.app.run_on_ui(_after_launch)
 
-            threading.Thread(target=_worker, daemon=True).start()
+            threading.Thread(target=_launch, daemon=True).start()
 
         _RelocateLocalVaultModal(self.app, self.app.theme, current_path, _on_submit)
+
+    def _cancel_relocate_local_op(self) -> None:
+        oid = self._relocate_op_id
+        if oid:
+            threading.Thread(
+                target=lambda: backend.local_dispatch("cancel", {"oid": oid}),
+                daemon=True,
+            ).start()
+
+    def _poll_relocate_local_op(self, current_path: str) -> None:
+        oid = self._relocate_op_id
+        if not oid:
+            return
+
+        def _worker() -> None:
+            ok, data, msg = backend.local_dispatch("poll", {"oid": oid})
+
+            def _ui() -> None:
+                if not ok:
+                    self._finish_relocate_local_op(
+                        error=msg, current_path=current_path
+                    )
+                    return
+                if self._relocate_modal is not None:
+                    self._relocate_modal.update_local(data)
+                if data.get("finished"):
+                    err = str(data.get("error") or "")
+                    res_data = data.get("result") or {}
+                    threading.Thread(
+                        target=lambda: backend.local_dispatch("forget", {"oid": oid}),
+                        daemon=True,
+                    ).start()
+                    self._finish_relocate_local_op(
+                        error=err or None,
+                        result=res_data,
+                        current_path=current_path,
+                    )
+                else:
+                    self.app.after(
+                        180, lambda: self._poll_relocate_local_op(current_path)
+                    )
+
+            self.app.run_on_ui(_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_relocate_local_op(
+        self,
+        error: Optional[str] = None,
+        result: Optional[Dict[str, Any]] = None,
+        current_path: str = "",
+    ) -> None:
+        self._relocate_op_id = ""
+        self.app.set_busy(False)
+        set_prevent_sleep(False)
+        self.app.set_status("")
+        if self._relocate_modal is not None:
+            self._relocate_modal.safe_close()
+            self._relocate_modal = None
+
+        if error:
+            if self._move_local_btn.winfo_exists():
+                self._move_local_btn.configure(
+                    state="normal",
+                    text="Cambiar directorio de bóveda local (sin recifrar)",
+                )
+            MessageModal(
+                self.app,
+                self.app.theme,
+                title="No se pudo mover la bóveda local",
+                message=error,
+                is_error=True,
+            )
+            return
+
+        data = result or {}
+        old_path = str(data.get("old_path") or current_path)
+        new_path = str(data.get("path") or "")
+        self.app.local_path = new_path
+        if old_path:
+            self.app.store.remove_recent_local_vault(old_path)
+        if new_path:
+            self.app.store.add_recent_local_vault(new_path)
+        self._render_subtab()
+        MessageModal(
+            self.app,
+            self.app.theme,
+            title="Directorio local actualizado",
+            message=(
+                f"La bóveda local se movió sin recifrar los archivos a:\n{new_path}"
+            ),
+            open_path=new_path,
+        )
 
     def _export_report(self) -> None:
         sid = self.app.cloud_session_id

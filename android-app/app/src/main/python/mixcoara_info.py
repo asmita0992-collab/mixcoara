@@ -110,6 +110,7 @@ CAMBIOS = [
         "Cambio de directorio de una bóveda cifrada sin volver a cifrar los archivos (Windows y Android, tanto local como en la nube WebDAV): "
         "desde Configuración se puede mover o renombrar la carpeta raíz de la bóveda local (instantáneo en la misma unidad o copia verificada + limpieza si cambia de unidad) "
         "y mover el directorio raíz de la bóveda en WebDAV mediante MOVE (con respaldo COPY+DELETE y soporte de rutas anidadas), actualizando automáticamente la conexión guardada y la lista de recientes.",
+        "Windows: ventana modal de progreso en vivo al mover una bóveda local (sin recifrar) y telemetría ampliada en operaciones locales, mostrando etapa actual, archivo en curso, porcentaje, bytes copiados/totales, velocidad, tiempo restante estimado (ETA), tiempo transcurrido y cancelación segura.",
     ]),
     ("3.1.0", "24-12-2026", [
         "Administrador de archivos integrado en bóvedas locales y WebDAV (Windows y Android): "

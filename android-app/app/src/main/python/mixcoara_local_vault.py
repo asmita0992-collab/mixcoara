@@ -504,16 +504,15 @@ def delete_entry(sid, entry="", entries=None):
         _reg.info("local_delete_ok", nombre=label, eliminados=len(to_remove))
     return {"deleted": len(to_remove)}
 
-def relocate_vault(sid, new_parent="", new_name="", new_path=""):
+def _relocate(s, new_parent="", new_name="", new_path="", op=None):
     """Mueve el directorio completo de una bóveda local abierta sin volver a cifrar archivos."""
-    s = _session(sid)
-    _check_not_busy(s)
-    if any(x["path"] == s["path"] and x["busy"] for x in _sessions.values()):
-        raise VaultError("Ya hay una operación en curso sobre esta bóveda.")
-    if sum(x["path"] == s["path"] for x in _sessions.values()) > 1:
-        raise VaultError("Bloquea las otras sesiones de esta bóveda antes de cambiar su directorio.")
-
     src = s["path"]
+    if op is not None:
+        _phase(op, "Moviendo bóveda local", 0)
+        op["stage"] = "Validando origen y destino…"
+        op["current"] = str(src)
+        _check(op)
+
     if new_path and str(new_path).strip():
         raw_dst = Path(str(new_path).strip()).expanduser()
         folder_name = _safe(raw_dst.name)
@@ -546,10 +545,13 @@ def relocate_vault(sid, new_parent="", new_name="", new_path=""):
     if not (src / INDEX).is_file():
         raise VaultError("No se encontró el índice cifrado de la bóveda actual.")
 
-    s["busy"] = True
     moved_cross_device = False
     work = None
     try:
+        if op is not None:
+            _check(op)
+            op["stage"] = "Intentando traslado directo en la misma unidad…"
+            op["current"] = str(dst)
         try:
             os.rename(src, dst)
         except OSError as exc:
@@ -558,28 +560,85 @@ def relocate_vault(sid, new_parent="", new_name="", new_path=""):
             if exc.errno != errno.EXDEV and win_err != 17:
                 raise VaultError(f"No se pudo mover la bóveda al nuevo directorio: {exc}") from exc
             moved_cross_device = True
+            if op is not None:
+                _phase(op, "Analizando bóveda local", 0)
+                op["stage"] = "Calculando tamaño y archivos a copiar…"
+                op["current"] = str(src)
+
             total_bytes = 0
-            for root_dir, _dirs, files in os.walk(src):
+            rel_dirs = []
+            file_items = []
+            for root_dir, dirs, files in os.walk(src):
+                if op is not None:
+                    _check(op)
+                root_path = Path(root_dir)
+                for dname in dirs:
+                    dpath = root_path / dname
+                    if dpath.is_symlink():
+                        raise VaultError("No se admiten enlaces simbólicos dentro de la bóveda.")
+                    rel_dirs.append(dpath.relative_to(src))
                 for fname in files:
-                    fpath = Path(root_dir) / fname
+                    if op is not None:
+                        _check(op)
+                    fpath = root_path / fname
                     if fpath.is_symlink():
                         raise VaultError("No se admiten enlaces simbólicos dentro de la bóveda.")
                     try:
-                        total_bytes += fpath.stat().st_size
+                        fsize = fpath.stat().st_size
                     except OSError:
-                        pass
+                        fsize = 0
+                    total_bytes += fsize
+                    file_items.append((fpath, fpath.relative_to(src), fsize))
             if shutil.disk_usage(dst_parent).free < total_bytes + 2 * 1024 * 1024:
                 raise VaultError("Espacio insuficiente en la unidad de destino para mover la bóveda.")
 
             work = dst_parent / (".mixcoara-move-" + _id())
-            shutil.copytree(src, work, symlinks=False)
+            work.mkdir(parents=True, exist_ok=False)
+            for rel_dir in rel_dirs:
+                (work / rel_dir).mkdir(parents=True, exist_ok=True)
+
+            if op is not None:
+                _phase(op, "Moviendo bóveda local (sin recifrar)", total_bytes)
+                op["stage"] = "Copiando archivos cifrados a la nueva unidad…"
+                op["files"] = 0
+                op["files_total"] = len(file_items)
+
+            copy_chunk = 1024 * 1024
+            for src_file, rel_path, _fsize in file_items:
+                if op is not None:
+                    _check(op)
+                    op["current"] = str(rel_path)
+                dst_file = work / rel_path
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                with open(src_file, "rb") as fi, open(dst_file, "wb") as fo:
+                    while True:
+                        if op is not None:
+                            _check(op)
+                        buf = fi.read(copy_chunk)
+                        if not buf:
+                            break
+                        fo.write(buf)
+                        if op is not None:
+                            op["done"] += len(buf)
+                try:
+                    shutil.copystat(src_file, dst_file)
+                except OSError:
+                    pass
+                if op is not None:
+                    op["files"] += 1
 
             # Verificar encabezado, índice y existencia/tamaño de cada archivo cifrado .gcm
+            if op is not None:
+                _check(op)
+                op["stage"] = "Verificando integridad de la bóveda copiada…"
+                op["current"] = "Comprobando encabezado, índice y archivos cifrados…"
             h_new = _header(work)
             if h_new.get("id") != s["vid"]:
                 raise VaultError("La verificación de metadatos tras copiar falló.")
             _index(work, s["key"], s["vid"])
             for n in s["nodes"]:
+                if op is not None:
+                    _check(op)
                 if not n.get("dir"):
                     orig_blob = src / "d" / (n["id"] + ".gcm")
                     new_blob = work / "d" / (n["id"] + ".gcm")
@@ -587,10 +646,17 @@ def relocate_vault(sid, new_parent="", new_name="", new_path=""):
                         if not new_blob.is_file() or new_blob.stat().st_size != orig_blob.stat().st_size:
                             raise VaultError(f"La copia del archivo cifrado {n['id']}.gcm quedó incompleta.")
 
+            if op is not None:
+                _check(op)
+                op["stage"] = "Activando nueva ubicación…"
+                op["current"] = str(dst)
             if dst.exists() or dst.is_symlink():
                 raise VaultError(f"El destino «{dst}» fue creado durante el traslado; no se sobrescribe.")
             os.rename(work, dst)
             work = None
+            if op is not None:
+                op["stage"] = "Eliminando copia anterior en la unidad de origen…"
+                op["current"] = str(src)
             try:
                 _eliminar_origen_seguro(src)
             except Exception as rm_exc:
@@ -605,11 +671,25 @@ def relocate_vault(sid, new_parent="", new_name="", new_path=""):
             "old_path": str(src),
             "path": str(resolved_dst),
             "moved_cross_device": moved_cross_device,
+            "message": f"La bóveda local se movió sin recifrar los archivos a:\n{resolved_dst}",
         }
     except BaseException:
         if work is not None and work.exists():
             shutil.rmtree(work, ignore_errors=True)
         raise
+
+
+def relocate_vault(sid, new_parent="", new_name="", new_path=""):
+    """Mueve el directorio completo de una bóveda local abierta sin volver a cifrar archivos."""
+    s = _session(sid)
+    _check_not_busy(s)
+    if any(x["path"] == s["path"] and x["busy"] for x in _sessions.values()):
+        raise VaultError("Ya hay una operación en curso sobre esta bóveda.")
+    if sum(x["path"] == s["path"] for x in _sessions.values()) > 1:
+        raise VaultError("Bloquea las otras sesiones de esta bóveda antes de cambiar su directorio.")
+    s["busy"] = True
+    try:
+        return _relocate(s, new_parent=new_parent, new_name=new_name, new_path=new_path, op=None)
     finally:
         s["busy"] = False
 
@@ -624,7 +704,7 @@ def _check(op):
     if op["cancel"]: raise Cancelled("Operación cancelada; los originales no se modificaron.")
 
 def _phase(op, phase, total=0):
-    op.update(phase=phase, done=0, total=total, start=time.monotonic(), current="")
+    op.update(phase=phase, stage="", done=0, total=total, start=time.monotonic(), current="")
 
 def _crypt_file(s, src, dst, ident, op, decrypt=False):
     tmp = dst.with_name(dst.name + "." + _id() + ".part")
@@ -1034,18 +1114,18 @@ def _export(s, ident, output, op, entries=None):
     finally:
         if work.exists(): shutil.rmtree(work)
 
-def start(sid, kind, source="", parent="", entry="", output="", sources=None, entries=None, delete_source=False, delete_skipped=False):
+def start(sid, kind, source="", parent="", entry="", output="", sources=None, entries=None, delete_source=False, delete_skipped=False, new_parent="", new_name="", new_path=""):
     s=_session(sid)
-    if kind not in ("import","export"): raise VaultError("Operación no válida.")
+    if kind not in ("import","export","relocate"): raise VaultError("Operación no válida.")
     if any(x["path"]==s["path"] and x["busy"] for x in _sessions.values()):
         raise VaultError("Ya hay una operación sobre esta bóveda.")
     # No se permite una segunda sesión que pueda sobrescribir un índice obsoleto.
     if sum(x["path"]==s["path"] for x in _sessions.values())>1:
         raise VaultError("Bloquea las otras sesiones de esta bóveda antes de modificarla.")
     s["busy"]=True; oid=_id()
-    op={"report_path":"","phase":"Preparando", "done":0,"total":0,"files":0,"current":"","start":time.monotonic(),"finished":False,"cancel":False,"error":"","result":{}}
+    op={"report_path":"","phase":"Preparando","stage":"","done":0,"total":0,"files":0,"files_total":0,"current":"","start":time.monotonic(),"finished":False,"cancel":False,"error":"","result":{}}
     _ops[oid]=op
-    if _rep is not None:
+    if _rep is not None and kind in ("import", "export"):
         try:
             r=_rep.OperationReport("importacion" if kind=="import" else "exportacion","local",oid,
                                    boveda=s["path"].name,destino=(output if kind=="export" else s["path"].name))
@@ -1054,7 +1134,12 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None, en
     def run():
         err=""
         try:
-            op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source),delete_skipped=bool(delete_skipped)) if kind=="import" else _export(s,entry,output,op,entries=entries)
+            if kind == "import":
+                op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source),delete_skipped=bool(delete_skipped))
+            elif kind == "export":
+                op["result"]=_export(s,entry,output,op,entries=entries)
+            else:
+                op["result"]=_relocate(s,new_parent=new_parent,new_name=new_name,new_path=new_path,op=op)
         except Exception as e:
             err=str(e) or type(e).__name__; op["error"]=err
             if _reg is not None and not op["cancel"]:
@@ -1073,7 +1158,16 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None, en
 def poll(oid):
     op=_ops.get(oid)
     if not op: raise VaultError("Operación no encontrada.")
-    return {k: v for k, v in op.items() if not k.startswith("_")}
+    snap = {k: v for k, v in op.items() if not k.startswith("_")}
+    elapsed = max(0.0, time.monotonic() - float(op.get("start") or 0.0))
+    done = int(op.get("done") or 0)
+    total = int(op.get("total") or 0)
+    speed = (done / elapsed) if (elapsed > 0.05 and done > 0) else 0.0
+    eta = ((total - done) / speed) if (speed > 0 and total > done) else None
+    snap["elapsed"] = elapsed
+    snap["speed"] = speed
+    snap["eta"] = eta
+    return snap
 
 def cancel(oid):
     if oid in _ops: _ops[oid]["cancel"]=True
