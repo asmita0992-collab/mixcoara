@@ -1,6 +1,8 @@
 package com.mixcoara.app
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,7 +16,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
@@ -40,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import java.io.File
 
 /**
  * Configuración unificada de Mixcoara. Reúne en un solo lugar todo lo que antes
@@ -56,8 +61,142 @@ fun ConfiguracionBasica(
     val localModel: LocalDirectoryViewModel = viewModel()
     val localState by localModel.state.collectAsStateWithLifecycle()
 
+    var showMoveCloudDialog by rememberSaveable { mutableStateOf(false) }
+    var newCloudFolder by rememberSaveable { mutableStateOf("") }
+
+    var showMoveLocalDialog by rememberSaveable { mutableStateOf(false) }
+    var newLocalParent by rememberSaveable { mutableStateOf("") }
+    var newLocalName by rememberSaveable { mutableStateOf("") }
+    var moveLocalPickerError by remember { mutableStateOf("") }
+
+    val pickLocalParent = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            runCatching { localTreePath(uri) }
+                .onSuccess {
+                    newLocalParent = it
+                    moveLocalPickerError = ""
+                }
+                .onFailure { moveLocalPickerError = it.message ?: "No se pudo usar esa carpeta." }
+        }
+    }
+
     LaunchedEffect(Unit) {
         model.refreshBatteryOptOutState()
+    }
+
+    if (showMoveCloudDialog) {
+        AlertDialog(
+            onDismissRequest = { showMoveCloudDialog = false },
+            title = { Text("Cambiar directorio en la nube") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Directorio actual: ${state.config.folder.ifBlank { "Mixcoara" }}\n" +
+                            "Escribe el nuevo nombre o ruta en WebDAV (p. ej. NuevaBoveda o Respaldos/MiBoveda). " +
+                            "Los archivos cifrados se mueven en el servidor sin recifrar.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = newCloudFolder,
+                        onValueChange = { newCloudFolder = it },
+                        label = { Text("Nuevo directorio en WebDAV") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = newCloudFolder.trim().isNotEmpty(),
+                    onClick = {
+                        val target = newCloudFolder.trim()
+                        showMoveCloudDialog = false
+                        model.moveCloudVault(target) { ok, detail ->
+                            val ctx = activity.applicationContext
+                            Toast.makeText(
+                                ctx,
+                                if (ok) "Directorio en la nube cambiado a «$detail»." else detail,
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    },
+                ) { Text("Mover bóveda") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMoveCloudDialog = false }) { Text("Cancelar") }
+            },
+        )
+    }
+
+    if (showMoveLocalDialog) {
+        AlertDialog(
+            onDismissRequest = { showMoveLocalDialog = false },
+            title = { Text("Cambiar directorio local") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Ubicación actual: ${localState.path}\n" +
+                            "Los archivos cifrados (.gcm) se mueven tal cual, sin volver a cifrarse.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedButton(
+                        onClick = { pickLocalParent.launch(null) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Elegir carpeta padre de destino")
+                    }
+                    OutlinedTextField(
+                        value = newLocalParent,
+                        onValueChange = { newLocalParent = it; moveLocalPickerError = "" },
+                        label = { Text("Carpeta padre de destino") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newLocalName,
+                        onValueChange = { newLocalName = it },
+                        label = { Text("Nombre de la carpeta de la bóveda") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (newLocalParent.isNotBlank() && newLocalName.isNotBlank()) {
+                        Text(
+                            "Nuevo directorio: ${File(newLocalParent.trim(), newLocalName.trim()).path}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (moveLocalPickerError.isNotBlank()) {
+                        Text(
+                            moveLocalPickerError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = newLocalParent.trim().isNotEmpty() && newLocalName.trim().isNotEmpty(),
+                    onClick = {
+                        val parentDir = newLocalParent.trim()
+                        val folderName = newLocalName.trim()
+                        showMoveLocalDialog = false
+                        localModel.relocate(parentDir, folderName) { ok, detail ->
+                            val ctx = activity.applicationContext
+                            Toast.makeText(
+                                ctx,
+                                if (ok) "Bóveda local movida a: $detail" else detail,
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    },
+                ) { Text("Mover bóveda") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMoveLocalDialog = false }) { Text("Cancelar") }
+            },
+        )
     }
 
     ScreenList {
@@ -123,6 +262,36 @@ fun ConfiguracionBasica(
                     Text(
                         if (state.sessionId == null) "Abre la bóveda para usar esta opción." else "Usar biometría para desbloquear",
                         style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+
+                // --- Directorio de la bóveda en la nube (sin recifrar) ---
+                HorizontalDivider()
+                Text("Directorio de la bóveda en la nube", fontWeight = FontWeight.Bold)
+                Text(
+                    "Directorio actual: ${state.config.folder.ifBlank { "Mixcoara" }}. " +
+                        "Mueve toda la bóveda cifrada a otra carpeta del mismo servidor WebDAV " +
+                        "sin volver a cifrar ni subir los archivos.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        newCloudFolder = state.config.folder.ifBlank { "Mixcoara" }
+                        showMoveCloudDialog = true
+                    },
+                    enabled = !state.busy && state.sessionId != null,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Cambiar directorio (sin recifrar)")
+                }
+                if (state.sessionId == null) {
+                    Text(
+                        "Abre primero la bóveda WebDAV para cambiar su directorio en la nube.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
@@ -262,6 +431,38 @@ fun ConfiguracionBasica(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                // --- Directorio de la bóveda local (sin recifrar) ---
+                HorizontalDivider()
+                Text("Directorio de la bóveda local", fontWeight = FontWeight.Bold)
+                Text(
+                    "Mueve toda la bóveda cifrada a otra carpeta del almacenamiento " +
+                        "sin volver a cifrar los archivos.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        val cur = File(localState.path)
+                        newLocalParent = cur.parent.orEmpty()
+                        newLocalName = cur.name
+                        moveLocalPickerError = ""
+                        showMoveLocalDialog = true
+                    },
+                    enabled = !localState.busy && localState.session.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Cambiar directorio local (sin recifrar)")
+                }
+                if (localState.session.isBlank()) {
+                    Text(
+                        "Abre primero una bóveda local para cambiar su directorio.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
 
                 // --- Reporte de bóveda local ---
                 HorizontalDivider()

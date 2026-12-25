@@ -685,6 +685,23 @@ def regenerar_clave_recuperacion(session_id: str, frase_actual: str) -> str:
         return _respuesta(False, "regenerate_key_failed", f"{type(ex).__name__}: {ex}")
 
 
+def mover_boveda_nube(session_id: str, new_folder: str) -> str:
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        nueva = nube.mover_boveda_nube(dav, new_folder)
+        registro.info("webdav_mover_boveda_ok", nueva_carpeta=nueva)
+        return _respuesta(
+            True,
+            "vault_moved",
+            f"Directorio de la bóveda cambiado a «{nueva}» sin volver a cifrar.",
+            data={"folder": nueva},
+        )
+    except Exception as ex:
+        registro.error("webdav_mover_boveda_fallo", exc=ex, destino=new_folder)
+        return _respuesta(False, "move_vault_failed", str(ex))
+
+
 def leer_registro(max_lineas: int = 250) -> str:
     try:
         texto = registro.leer(max_lineas)

@@ -137,6 +137,9 @@ class PythonBridge(context: Context) {
     fun regenerateRecoveryKey(sessionId: String, currentPassphrase: String): BridgeResult =
         invoke("regenerar_clave_recuperacion", sessionId, currentPassphrase)
 
+    fun moveCloudVault(sessionId: String, newFolder: String): BridgeResult =
+        invoke("mover_boveda_nube", sessionId, newFolder)
+
     fun readLogs(maxLines: Int = 250): BridgeResult =
         invoke("leer_registro", maxLines)
 

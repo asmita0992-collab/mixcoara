@@ -394,30 +394,51 @@ def cargar_env(ruta_env: Path):
 # ===========================================================================
 # Cliente WebDAV con requests (streaming en Windows y Android)
 # ===========================================================================
+def normalizar_carpeta_webdav(carpeta: str) -> str:
+    """Normaliza una ruta relativa de carpeta WebDAV (soporta subcarpetas con '/')."""
+    if not isinstance(carpeta, str):
+        raise ErrorBoveda("Directorio remoto no válido.")
+    partes = [p.strip() for p in carpeta.replace("\\", "/").split("/") if p.strip()]
+    if not partes:
+        raise ErrorBoveda("El nombre del directorio en la nube no puede estar vacío.")
+    for p in partes:
+        if p in (".", "..") or "\x00" in p or any(ord(c) < 32 for c in p):
+            raise ErrorBoveda(f"Nombre de carpeta no válido: «{p}».")
+    return "/".join(partes)
+
+
 class ClienteWebDAV:
     def __init__(self, url: str, usuario: str, password: str, carpeta: str = VAULT_DIR):
         self.base = url.rstrip("/")
-        self.carpeta = carpeta
+        self.carpeta = normalizar_carpeta_webdav(carpeta) if (carpeta and carpeta.strip()) else VAULT_DIR
         self._usuario, self._password = usuario, password
         self._session = requests.Session()
         self._session.auth = HTTPBasicAuth(usuario, password)
         self.ultimo_error = ""
 
-    def url(self, rel: str = "") -> str:
-        partes = [self.carpeta] + [p for p in rel.replace("\\", "/").split("/") if p]
+    def url_para_carpeta(self, carpeta_remota: str, rel: str = "") -> str:
+        partes_base = [p for p in carpeta_remota.replace("\\", "/").split("/") if p]
+        partes_rel = [p for p in rel.replace("\\", "/").split("/") if p]
+        partes = partes_base + partes_rel
         return self.base + "/" + "/".join(quote(p, safe="") for p in partes)
 
-    def _abrir(self, metodo, rel, data=None, headers=None, timeout=60):
+    def url(self, rel: str = "") -> str:
+        return self.url_para_carpeta(self.carpeta, rel)
+
+    def _abrir_url(self, metodo, target_url: str, data=None, headers=None, timeout=60):
         if not asegurar_certificados():
             raise ErrorRed("No se encontró el paquete de certificados TLS y no se pudo recrear. "
                            "Revisa el permiso «Acceso a todos los archivos» (detalles en el registro).")
         try:
             return self._session.request(
-                metodo, self.url(rel), data=data, headers=headers or {},
+                metodo, target_url, data=data, headers=headers or {},
                 timeout=timeout, stream=True, allow_redirects=True)
         except requests.RequestException as e:
             self.ultimo_error = f"{type(e).__name__}: {e}"
             raise ErrorRed(f"No se pudo conectar con el servidor WebDAV: {type(e).__name__}: {e}") from e
+
+    def _abrir(self, metodo, rel, data=None, headers=None, timeout=60):
+        return self._abrir_url(metodo, self.url(rel), data=data, headers=headers, timeout=timeout)
 
     def _detalle_http(self, resp) -> str:
         razon = getattr(resp, "reason", "") or ""
@@ -438,8 +459,26 @@ class ClienteWebDAV:
         finally:
             r.close()
 
+    def asegurar_padres_remotos(self, carpeta_remota: str) -> bool:
+        """Crea las carpetas padre de carpeta_remota si tiene niveles anidados (ej. A/B/C -> crea A y A/B)."""
+        partes = [p for p in carpeta_remota.replace("\\", "/").split("/") if p]
+        for i in range(1, len(partes)):
+            sub = "/".join(partes[:i])
+            r = self._abrir_url("MKCOL", self.url_para_carpeta(sub), data=b"", timeout=30)
+            try:
+                ok = self._codigo(r) in (200, 201, 204, 405)
+                if not ok:
+                    self.ultimo_error = f"MKCOL {sub}: {self._detalle_http(r)}"
+                    reg.error("mkcol_padre_fallo", rel=sub, http=self._detalle_http(r))
+                    return False
+            finally:
+                r.close()
+        return True
+
     def asegurar(self, rel: str) -> bool:
         """Crea la jerarquía (una llamada MKCOL por nivel), incluida Boveda/."""
+        if not self.asegurar_padres_remotos(self.carpeta):
+            return False
         partes = [p for p in rel.replace("\\", "/").split("/") if p]
         if not self.mkcol(""):
             return False
@@ -829,6 +868,110 @@ def abrir_boveda_nube(dav: ClienteWebDAV, frase: Optional[str] = None,
     if recuperacion:
         return mc.abrir_con_recuperacion(arch, recuperacion)
     return mc.abrir_con_frase(arch, frase or "")
+
+
+def mover_boveda_nube(dav: ClienteWebDAV, nueva_carpeta: str) -> str:
+    """Cambia el directorio raíz de la bóveda en WebDAV (MOVE / COPY+DELETE) sin recifrar nada."""
+    origen = normalizar_carpeta_webdav(dav.carpeta)
+    destino = normalizar_carpeta_webdav(nueva_carpeta)
+    if destino == origen:
+        raise ErrorBoveda("La bóveda ya se encuentra en ese directorio en la nube.")
+    if destino.startswith(origen + "/") or origen.startswith(destino + "/"):
+        raise ErrorBoveda(
+            "El directorio de destino no puede estar dentro de la bóveda actual ni contenerla."
+        )
+    if not boveda_existe(dav):
+        raise ErrorBoveda(f"No se encontró {mc.NOMBRE_ARCHIVO_LLAVE} en el directorio actual («{origen}»).")
+
+    dest_url = dav.url_para_carpeta(destino)
+    # Comprobar que el destino no exista ya
+    r_check = dav._abrir_url("PROPFIND", dest_url, data=b"", headers={"Depth": "0"}, timeout=30)
+    try:
+        cod_check = dav._codigo(r_check)
+        if cod_check in (200, 207):
+            raise ErrorBoveda(f"Ya existe un archivo o carpeta en «{destino}». Elige otro directorio.")
+        if cod_check in (401, 403):
+            raise ErrorRed(f"El servidor rechazó el acceso al destino (HTTP {cod_check}).")
+    finally:
+        r_check.close()
+
+    # Crear carpetas padre si el destino es una ruta anidada (p. ej. Respaldos/MiBoveda)
+    if not dav.asegurar_padres_remotos(destino):
+        raise ErrorRed(
+            f"No se pudieron crear las carpetas padre de «{destino}»: {dav.ultimo_error}"
+        )
+
+    # Mover toda la colección en el servidor WebDAV (instantáneo, sin recifrar ni resubir)
+    src_url = dav.url("")
+    r_move = dav._abrir_url(
+        "MOVE",
+        src_url,
+        data=b"",
+        headers={"Destination": dest_url, "Overwrite": "F"},
+        timeout=300,
+    )
+    try:
+        cod = dav._codigo(r_move)
+        detalle = dav._detalle_http(r_move)
+    finally:
+        r_move.close()
+
+    usado_copy = False
+    if cod in (200, 201, 204):
+        pass
+    elif cod == 412:
+        raise ErrorBoveda(f"Ya existe un elemento en «{destino}»; no se sobrescribe.")
+    elif cod in (405, 501):
+        # Respaldo server-side: COPY (Depth: infinity) + verificación + DELETE
+        r_copy = dav._abrir_url(
+            "COPY",
+            src_url,
+            data=b"",
+            headers={"Destination": dest_url, "Overwrite": "F", "Depth": "infinity"},
+            timeout=300,
+        )
+        try:
+            cod_copy = dav._codigo(r_copy)
+            detalle_copy = dav._detalle_http(r_copy)
+        finally:
+            r_copy.close()
+        if cod_copy not in (200, 201, 204):
+            raise ErrorRed(
+                f"El servidor WebDAV no permite mover ni copiar la carpeta de la bóveda "
+                f"(MOVE: {detalle}; COPY: {detalle_copy})."
+            )
+        usado_copy = True
+    else:
+        raise ErrorRed(f"No se pudo mover la bóveda en WebDAV ({detalle}).")
+
+    # Verificar que masterkey.vaultdav exista en el nuevo directorio
+    llave_nueva_url = dav.url_para_carpeta(destino, mc.NOMBRE_ARCHIVO_LLAVE)
+    r_ver = dav._abrir_url("HEAD", llave_nueva_url, timeout=30)
+    try:
+        existe_en_destino = dav._codigo(r_ver) == 200
+    finally:
+        r_ver.close()
+    if not existe_en_destino:
+        raise ErrorBoveda(
+            f"El servidor no confirmó {mc.NOMBRE_ARCHIVO_LLAVE} en el nuevo directorio «{destino}»."
+        )
+
+    if usado_copy:
+        r_del = dav._abrir_url("DELETE", src_url, timeout=180)
+        try:
+            if dav._codigo(r_del) not in (200, 204, 404):
+                reg.aviso(
+                    "webdav_mover_copy_origen_no_borrado",
+                    anterior=origen,
+                    nuevo=destino,
+                    http=dav._detalle_http(r_del),
+                )
+        finally:
+            r_del.close()
+
+    dav.carpeta = destino
+    reg.info("webdav_mover_boveda_ok", anterior=origen, nuevo=destino, metodo="COPY+DELETE" if usado_copy else "MOVE")
+    return destino
 
 
 def cambiar_frase_nube(dav: ClienteWebDAV, frase_actual: Optional[str],

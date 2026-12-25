@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING
+from pathlib import Path
+from tkinter import filedialog
+from typing import Callable, TYPE_CHECKING
 
 import customtkinter as ctk
 
@@ -11,14 +13,18 @@ from .. import backend, paths, quick_unlock
 from ..quick_unlock_ui import render_settings_card as render_quick_unlock_card
 from ..themes import THEMES, ThemePalette
 from ..widgets import (
+    BaseModal,
     ConfirmModal,
     HeroCard,
     MessageModal,
     PasswordEntry,
     RecoveryKeyModal,
+    TextPromptModal,
     font_body,
     font_small,
+    font_title,
     make_card,
+    make_entry,
     make_primary_button,
     make_scrollable,
     make_secondary_button,
@@ -37,6 +43,142 @@ def _invalidate_quick(app) -> None:
         quick_unlock.invalidate(quick_unlock.cloud_vault_id(cfg.url, cfg.username, cfg.folder))
     except Exception:
         pass
+
+
+class _RelocateLocalVaultModal(BaseModal):
+    """Modal para cambiar el directorio de una bóveda local abierta sin recifrar."""
+
+    def __init__(
+        self,
+        master,
+        theme: ThemePalette,
+        current_path: str,
+        on_submit: Callable[[str, str], None],
+    ) -> None:
+        super().__init__(master, theme, "Cambiar directorio de bóveda local", width=540, height=380)
+        cur = Path(current_path)
+
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            box,
+            text="Cambiar directorio sin recifrar",
+            text_color=theme.primary,
+            font=font_title(17, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            box,
+            text=f"Ubicación actual: {current_path}\nLos archivos cifrados (.gcm) se mueven tal cual, sin volver a cifrarse.",
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+            justify="left",
+            wraplength=490,
+        ).pack(fill="x", pady=(4, 12))
+
+        ctk.CTkLabel(
+            box,
+            text="Carpeta padre de destino",
+            text_color=theme.on_surface_variant,
+            font=font_small(12, bold=True),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        row_dir = ctk.CTkFrame(box, fg_color="transparent")
+        row_dir.pack(fill="x", pady=(0, 10))
+        parent_entry = make_entry(row_dir, theme, placeholder=r"D:\Bovedas")
+        parent_entry.insert(0, str(cur.parent))
+        parent_entry.pack(side="left", fill="x", expand=True)
+
+        def _browse() -> None:
+            picked = filedialog.askdirectory(
+                parent=self,
+                title="Seleccionar carpeta de destino",
+                initialdir=parent_entry.get().strip() or str(cur.parent),
+            )
+            if picked:
+                parent_entry.delete(0, "end")
+                parent_entry.insert(0, picked)
+                _update_preview()
+
+        make_secondary_button(
+            row_dir, theme, text="Examinar…", width=105, height=38, command=_browse
+        ).pack(side="left", padx=(8, 0))
+
+        ctk.CTkLabel(
+            box,
+            text="Nombre de la carpeta de la bóveda",
+            text_color=theme.on_surface_variant,
+            font=font_small(12, bold=True),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+        name_entry = make_entry(box, theme, placeholder="MiBovedaLocal")
+        name_entry.insert(0, cur.name)
+        name_entry.pack(fill="x", pady=(0, 8))
+
+        preview_lbl = ctk.CTkLabel(
+            box,
+            text="",
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+            justify="left",
+            wraplength=490,
+        )
+        preview_lbl.pack(fill="x", pady=(0, 12))
+
+        def _update_preview(_event=None) -> None:
+            p = parent_entry.get().strip().strip('"')
+            n = name_entry.get().strip()
+            if p and n:
+                preview_lbl.configure(text=f"Nuevo directorio: {Path(p) / n}")
+            else:
+                preview_lbl.configure(text="Completa la carpeta padre y el nombre.")
+
+        parent_entry.bind("<KeyRelease>", _update_preview)
+        name_entry.bind("<KeyRelease>", _update_preview)
+        _update_preview()
+
+        btn_row = ctk.CTkFrame(box, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x")
+
+        def _go() -> None:
+            parent_dir = parent_entry.get().strip().strip('"')
+            folder_name = name_entry.get().strip()
+            if not parent_dir or not Path(parent_dir).is_dir():
+                MessageModal(
+                    self,
+                    theme,
+                    "Carpeta no válida",
+                    "Selecciona una carpeta padre existente.",
+                    is_error=True,
+                )
+                return
+            if (
+                not folder_name
+                or folder_name in (".", "..")
+                or "/" in folder_name
+                or "\\" in folder_name
+            ):
+                MessageModal(
+                    self,
+                    theme,
+                    "Nombre no válido",
+                    "Escribe un nombre de carpeta válido sin barras.",
+                    is_error=True,
+                )
+                return
+            self.destroy()
+            on_submit(parent_dir, folder_name)
+
+        make_secondary_button(btn_row, theme, text="Cancelar", width=110, command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+        make_primary_button(btn_row, theme, text="Mover bóveda", width=140, command=_go).pack(
+            side="right"
+        )
 
 
 class SettingsTab(ctk.CTkFrame):
@@ -150,6 +292,45 @@ class SettingsTab(ctk.CTkFrame):
         cloud_card.pack(fill="x", pady=(0, 14))
         cl_in = ctk.CTkFrame(cloud_card, fg_color="transparent")
         cl_in.pack(fill="x", padx=16, pady=14)
+
+        # --- Directorio de la bóveda en la nube (sin recifrar) ---
+        ctk.CTkLabel(
+            cl_in,
+            text="Directorio de la bóveda en la nube",
+            text_color=theme.on_surface,
+            font=font_body(13, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            cl_in,
+            text=f"Directorio actual: {cfg.folder or 'Mixcoara'}. "
+            "Mueve toda la bóveda cifrada a otra carpeta del mismo servidor WebDAV (p. ej. NuevaBoveda o Respaldos/MiBoveda) "
+            "sin volver a cifrar ni subir los archivos.",
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        ).pack(fill="x", pady=(4, 10))
+
+        self._move_cloud_btn = make_secondary_button(
+            cl_in,
+            theme,
+            text="Cambiar directorio de bóveda en la nube (sin recifrar)",
+            command=self._move_cloud_vault,
+            state="normal" if cloud_open else "disabled",
+        )
+        self._move_cloud_btn.pack(fill="x")
+        if not cloud_open:
+            ctk.CTkLabel(
+                cl_in,
+                text="Abre primero la bóveda WebDAV para cambiar su directorio en la nube.",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+                anchor="w",
+            ).pack(fill="x", pady=(4, 0))
+
+        ctk.CTkFrame(cl_in, height=1, fg_color=theme.border_color).pack(fill="x", pady=14)
 
         # Reporte de bóveda
         ctk.CTkLabel(
@@ -309,6 +490,42 @@ class SettingsTab(ctk.CTkFrame):
                 command=self._clear_recents,
             ).pack(fill="x")
 
+        # Cambiar directorio de bóveda local (sin recifrar)
+        ctk.CTkFrame(lc_in, height=1, fg_color=theme.border_color).pack(fill="x", pady=14)
+        ctk.CTkLabel(
+            lc_in,
+            text="Directorio de la bóveda local",
+            text_color=theme.on_surface,
+            font=font_body(13, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            lc_in,
+            text="Mueve toda la bóveda cifrada a otra carpeta o unidad sin volver a cifrar los archivos.",
+            text_color=theme.on_surface_variant,
+            font=font_small(12),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        ).pack(fill="x", pady=(4, 10))
+        local_open = bool(self.app.local_session_id)
+        self._move_local_btn = make_secondary_button(
+            lc_in,
+            theme,
+            text="Cambiar directorio de bóveda local (sin recifrar)",
+            command=self._move_local_vault,
+            state="normal" if local_open else "disabled",
+        )
+        self._move_local_btn.pack(fill="x")
+        if not local_open:
+            ctk.CTkLabel(
+                lc_in,
+                text="Abre primero una bóveda local para cambiar su directorio.",
+                text_color=theme.on_surface_variant,
+                font=font_small(11),
+                anchor="w",
+            ).pack(fill="x", pady=(4, 0))
+
         # Reporte de bóveda local (.txt)
         ctk.CTkFrame(lc_in, height=1, fg_color=theme.border_color).pack(fill="x", pady=14)
         ctk.CTkLabel(
@@ -328,7 +545,6 @@ class SettingsTab(ctk.CTkFrame):
             justify="left",
             wraplength=660,
         ).pack(fill="x", pady=(4, 10))
-        local_open = bool(self.app.local_session_id)
         self._local_report_btn = make_secondary_button(
             lc_in,
             theme,
@@ -473,6 +689,153 @@ class SettingsTab(ctk.CTkFrame):
     def _expand_passphrase_opts(self) -> None:
         self._show_passphrase_opts = True
         self._render_subtab()
+
+    def _move_cloud_vault(self) -> None:
+        sid = self.app.cloud_session_id
+        if not sid:
+            return
+        if self.app.is_busy():
+            MessageModal(
+                self.app,
+                self.app.theme,
+                title="Operación en curso",
+                message="Espera a que termine la operación actual antes de mover la bóveda.",
+            )
+            return
+        current_folder = self.app.cloud_config.folder or "Mixcoara"
+
+        def _on_submit(new_folder: str) -> None:
+            clean = new_folder.strip()
+            if not clean:
+                return
+            self.app.set_busy(True)
+            if self._move_cloud_btn.winfo_exists():
+                self._move_cloud_btn.configure(state="disabled", text="Moviendo bóveda en la nube…")
+            self.app.set_status("Cambiando directorio de la bóveda en WebDAV (sin recifrar)…")
+
+            def _worker() -> None:
+                res = backend.move_cloud_vault(sid, clean)
+
+                def _done() -> None:
+                    self.app.set_busy(False)
+                    self.app.set_status("")
+                    if res.ok:
+                        new_name = str((res.data or {}).get("folder") or clean)
+                        _invalidate_quick(self.app)
+                        self.app.cloud_config.folder = new_name
+                        self.app.store.save_config(self.app.cloud_config)
+                        if self.app.cloud_breadcrumbs:
+                            root_id, _old_lbl = self.app.cloud_breadcrumbs[0]
+                            self.app.cloud_breadcrumbs[0] = (root_id, new_name)
+                        self._render_subtab()
+                        MessageModal(
+                            self.app,
+                            self.app.theme,
+                            title="Directorio actualizado",
+                            message=(
+                                f"La bóveda en la nube se movió a «{new_name}» sin volver a cifrar los archivos.\n"
+                                "La conexión WebDAV guardada se actualizó automáticamente."
+                            ),
+                        )
+                    else:
+                        if self._move_cloud_btn.winfo_exists():
+                            self._move_cloud_btn.configure(
+                                state="normal",
+                                text="Cambiar directorio de bóveda en la nube (sin recifrar)",
+                            )
+                        MessageModal(
+                            self.app,
+                            self.app.theme,
+                            title="No se pudo cambiar el directorio",
+                            message=res.message,
+                            is_error=True,
+                        )
+
+                self.app.run_on_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        TextPromptModal(
+            self.app,
+            self.app.theme,
+            title="Cambiar directorio en la nube",
+            message=(
+                f"Directorio actual: {current_folder}\n"
+                "Escribe el nuevo nombre o ruta en WebDAV (por ejemplo: MiBoveda o Respaldos/MiBoveda). "
+                "Los archivos cifrados se mueven en el servidor sin recifrar."
+            ),
+            initial_value=current_folder,
+            placeholder="NuevaBoveda",
+            confirm_text="Mover bóveda",
+            on_submit=_on_submit,
+        )
+
+    def _move_local_vault(self) -> None:
+        sid = self.app.local_session_id
+        current_path = self.app.local_path
+        if not sid or not current_path:
+            return
+        if self.app.is_busy():
+            MessageModal(
+                self.app,
+                self.app.theme,
+                title="Operación en curso",
+                message="Espera a que termine la operación actual antes de mover la bóveda local.",
+            )
+            return
+
+        def _on_submit(parent_dir: str, folder_name: str) -> None:
+            self.app.set_busy(True)
+            if self._move_local_btn.winfo_exists():
+                self._move_local_btn.configure(state="disabled", text="Moviendo bóveda local…")
+            self.app.set_status("Moviendo directorio de la bóveda local (sin recifrar)…")
+
+            def _worker() -> None:
+                ok, data, msg = backend.local_dispatch(
+                    "relocate",
+                    {"sid": sid, "new_parent": parent_dir, "new_name": folder_name},
+                )
+
+                def _done() -> None:
+                    self.app.set_busy(False)
+                    self.app.set_status("")
+                    if ok:
+                        old_path = str(data.get("old_path") or current_path)
+                        new_path = str(data.get("path") or "")
+                        self.app.local_path = new_path
+                        if old_path:
+                            self.app.store.remove_recent_local_vault(old_path)
+                        if new_path:
+                            self.app.store.add_recent_local_vault(new_path)
+                        self._render_subtab()
+                        MessageModal(
+                            self.app,
+                            self.app.theme,
+                            title="Directorio local actualizado",
+                            message=(
+                                f"La bóveda local se movió sin recifrar los archivos a:\n{new_path}"
+                            ),
+                            open_path=new_path,
+                        )
+                    else:
+                        if self._move_local_btn.winfo_exists():
+                            self._move_local_btn.configure(
+                                state="normal",
+                                text="Cambiar directorio de bóveda local (sin recifrar)",
+                            )
+                        MessageModal(
+                            self.app,
+                            self.app.theme,
+                            title="No se pudo mover la bóveda local",
+                            message=msg,
+                            is_error=True,
+                        )
+
+                self.app.run_on_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        _RelocateLocalVaultModal(self.app, self.app.theme, current_path, _on_submit)
 
     def _export_report(self) -> None:
         sid = self.app.cloud_session_id

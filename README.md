@@ -40,6 +40,7 @@ No está planteada para tiendas ni repositorios públicos. En Android, el acceso
    - Compatibilidad con cifrado/descifrado de archivos sueltos `.mixcoara` (`MIXCOARA-LOCAL-1`).
 
 4. **Pestaña Configuración y Seguridad**:
+   - Cambio de directorio de una bóveda cifrada sin volver a cifrar los archivos (Windows y Android, tanto en bóvedas locales como en la nube WebDAV), actualizando automáticamente la conexión guardada y la lista de bóvedas recientes.
    - Cambio de frase segura sin recifrar archivos (reenvuelve la misma llave maestra).
    - Regeneración de clave de recuperación Base32 y actualización verificada del encabezado.
    - Reporte exportable `.txt` tanto de la bóveda en la nube como de la bóveda local (árbol de carpetas y tabla UUID/ID → ruta lógica) y reportes automáticos por operación en `Descargas/Mixcoara/reportes/operaciones/`.
@@ -89,5 +90,6 @@ powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 - Envío de bóveda local a la nube sin volver a cifrar los archivos (Windows y Android), con opción de subirla tal cual a WebDAV (respaldo directo incremental) o integrarla en la bóveda WebDAV abierta (`local.gcm` + `local.key.gcm`).
 - Soporte completo en listado, descarga, restauración y reportes WebDAV para archivos `local.gcm`, además de mostrar el resumen de elementos omitidos.
 - Salidas por defecto en la carpeta real de Descargas del usuario (incluyendo redirecciones a OneDrive): `Descargas\Mixcoara\{Descifrados, reportes, .temporales}`.
+- Cambio de directorio de bóvedas cifradas sin volver a cifrar los archivos (Windows y Android, local y WebDAV) desde Configuración, con soporte de rutas anidadas en WebDAV (`MOVE` / respaldo `COPY`+`DELETE`) y traslado instantáneo o verificado entre unidades en bóvedas locales.
 
 ![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/asmita0992-collab/mixcoara?utm_source=oss&utm_medium=github&utm_campaign=asmita0992-collab%2Fmixcoara&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)

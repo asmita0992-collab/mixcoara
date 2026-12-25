@@ -2,6 +2,7 @@
 from __future__ import annotations
 import base64
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -503,6 +504,116 @@ def delete_entry(sid, entry="", entries=None):
         _reg.info("local_delete_ok", nombre=label, eliminados=len(to_remove))
     return {"deleted": len(to_remove)}
 
+def relocate_vault(sid, new_parent="", new_name="", new_path=""):
+    """Mueve el directorio completo de una bóveda local abierta sin volver a cifrar archivos."""
+    s = _session(sid)
+    _check_not_busy(s)
+    if any(x["path"] == s["path"] and x["busy"] for x in _sessions.values()):
+        raise VaultError("Ya hay una operación en curso sobre esta bóveda.")
+    if sum(x["path"] == s["path"] for x in _sessions.values()) > 1:
+        raise VaultError("Bloquea las otras sesiones de esta bóveda antes de cambiar su directorio.")
+
+    src = s["path"]
+    if new_path and str(new_path).strip():
+        raw_dst = Path(str(new_path).strip()).expanduser()
+        folder_name = _safe(raw_dst.name)
+        parent_raw = raw_dst.parent
+    else:
+        if not new_parent or not str(new_parent).strip():
+            raise VaultError("Selecciona un directorio de destino válido.")
+        parent_raw = Path(str(new_parent).strip()).expanduser()
+        folder_name = _safe((new_name or src.name).strip())
+
+    if parent_raw.is_symlink():
+        raise VaultError("El directorio de destino no puede ser un enlace simbólico.")
+    try:
+        dst_parent = parent_raw.resolve(strict=True)
+    except OSError as exc:
+        raise VaultError("El directorio de destino no existe o no es accesible.") from exc
+    if not dst_parent.is_dir():
+        raise VaultError("El destino debe ser una carpeta existente.")
+
+    dst = dst_parent / folder_name
+    if dst == src:
+        raise VaultError("La bóveda ya se encuentra en ese directorio.")
+    if src in dst.parents or dst in src.parents:
+        raise VaultError("El directorio de destino no puede estar dentro de la bóveda actual ni contenerla.")
+    if dst.exists() or dst.is_symlink():
+        raise VaultError(f"Ya existe un archivo o carpeta en el destino: {dst}")
+
+    # Validar integridad mínima antes de mover
+    _header(src)
+    if not (src / INDEX).is_file():
+        raise VaultError("No se encontró el índice cifrado de la bóveda actual.")
+
+    s["busy"] = True
+    moved_cross_device = False
+    work = None
+    try:
+        try:
+            os.rename(src, dst)
+        except OSError as exc:
+            # EXDEV (18 en POSIX, 17 en Windows / winerror 17) indica cambio de unidad o volumen.
+            win_err = getattr(exc, "winerror", None)
+            if exc.errno != errno.EXDEV and win_err != 17:
+                raise VaultError(f"No se pudo mover la bóveda al nuevo directorio: {exc}") from exc
+            moved_cross_device = True
+            total_bytes = 0
+            for root_dir, _dirs, files in os.walk(src):
+                for fname in files:
+                    fpath = Path(root_dir) / fname
+                    if fpath.is_symlink():
+                        raise VaultError("No se admiten enlaces simbólicos dentro de la bóveda.")
+                    try:
+                        total_bytes += fpath.stat().st_size
+                    except OSError:
+                        pass
+            if shutil.disk_usage(dst_parent).free < total_bytes + 2 * 1024 * 1024:
+                raise VaultError("Espacio insuficiente en la unidad de destino para mover la bóveda.")
+
+            work = dst_parent / (".mixcoara-move-" + _id())
+            shutil.copytree(src, work, symlinks=False)
+
+            # Verificar encabezado, índice y existencia/tamaño de cada archivo cifrado .gcm
+            h_new = _header(work)
+            if h_new.get("id") != s["vid"]:
+                raise VaultError("La verificación de metadatos tras copiar falló.")
+            _index(work, s["key"], s["vid"])
+            for n in s["nodes"]:
+                if not n.get("dir"):
+                    orig_blob = src / "d" / (n["id"] + ".gcm")
+                    new_blob = work / "d" / (n["id"] + ".gcm")
+                    if orig_blob.is_file():
+                        if not new_blob.is_file() or new_blob.stat().st_size != orig_blob.stat().st_size:
+                            raise VaultError(f"La copia del archivo cifrado {n['id']}.gcm quedó incompleta.")
+
+            if dst.exists() or dst.is_symlink():
+                raise VaultError(f"El destino «{dst}» fue creado durante el traslado; no se sobrescribe.")
+            os.rename(work, dst)
+            work = None
+            try:
+                _eliminar_origen_seguro(src)
+            except Exception as rm_exc:
+                if _reg is not None:
+                    _reg.aviso("local_relocate_origen_no_borrado", anterior=str(src), nuevo=str(dst), causa=str(rm_exc))
+
+        resolved_dst = dst.resolve()
+        s["path"] = resolved_dst
+        if _reg is not None:
+            _reg.info("local_relocate_ok", anterior=str(src), nuevo=str(resolved_dst), otra_unidad=moved_cross_device)
+        return {
+            "old_path": str(src),
+            "path": str(resolved_dst),
+            "moved_cross_device": moved_cross_device,
+        }
+    except BaseException:
+        if work is not None and work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+        raise
+    finally:
+        s["busy"] = False
+
+
 def close(sid):
     s = _session(sid)
     if s["busy"]: raise VaultError("Espera a que termine la operación antes de bloquear.")
@@ -981,12 +1092,13 @@ def dispatch(action, payload="{}"):
                 "create":create,"open":open_vault,"recover":recover,"list":list_entries,
                 "search":search_entries,"report":export_report,"list_dirs":list_dirs,
                 "mkdir":mkdir,"rename":rename_entry,"move":move_entries,"delete":delete_entry,
+                "relocate":relocate_vault,
                 "check_import":check_import,
                 "close":close,"start":start,"poll":poll,"cancel":cancel,"forget":forget
             }
             if action not in funcs: raise VaultError("Acción no válida.")
             data=funcs[action](**args)
-        if _reg is not None and action in ("create", "open", "recover", "close"):
+        if _reg is not None and action in ("create", "open", "recover", "close", "relocate"):
             _reg.info("local_vault_" + action + "_ok", ruta=args.get("path", ""), sid=data.get("session", args.get("sid", "")))
         return json.dumps({"ok":True,"data":data},ensure_ascii=False)
     except Exception as e:

@@ -1361,6 +1361,53 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun moveCloudVault(newFolder: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        val current = _state.value
+        val sid = current.sessionId ?: return
+        if (current.busy) return
+        val clean = newFolder.trim()
+        if (clean.isEmpty()) {
+            _state.update { it.copy(error = "Escribe el nuevo directorio en la nube.") }
+            return
+        }
+        _state.update {
+            it.copy(
+                busy = true,
+                error = null,
+                message = "Moviendo directorio de la bóveda en la nube (sin recifrar)…",
+            )
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { bridge.moveCloudVault(sid, clean) }
+            if (res.ok) {
+                val movedFolder = res.data?.optString("folder").orEmpty().ifBlank { clean }
+                val oldConfig = _state.value.config
+                VaultBiometrics.remove(getApplication(), VaultBiometrics.cloudScope(oldConfig))
+                val updatedConfig = oldConfig.copy(folder = movedFolder)
+                store.save(updatedConfig)
+                val updatedCrumbs =
+                    _state.value.breadcrumbs.mapIndexed { index, node ->
+                        if (index == 0) node.copy(name = movedFolder) else node
+                    }
+                _state.update {
+                    it.copy(
+                        config = updatedConfig,
+                        breadcrumbs = updatedCrumbs,
+                        biometricEnabled = false,
+                        busy = false,
+                        error = null,
+                        message = "Directorio de la bóveda cambiado a «$movedFolder» sin volver a cifrar.",
+                    )
+                }
+                onDone(true, movedFolder)
+            } else {
+                val err = res.message.ifBlank { "No se pudo cambiar el directorio de la bóveda en la nube." }
+                _state.update { it.copy(busy = false, error = err) }
+                onDone(false, err)
+            }
+        }
+    }
+
     private fun parseErrors(array: JSONArray?): List<String> =
         buildList {
             if (array != null) {

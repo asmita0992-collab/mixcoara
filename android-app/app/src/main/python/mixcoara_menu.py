@@ -36,7 +36,7 @@ TIMEOUT_ESCRITURA = 300
 # ===========================================================================
 class ClienteWebDAVRobusto(ClienteWebDAV):
     def _abrir(self, metodo, rel, data=None, headers=None, timeout=60):
-        tope = TIMEOUT_ESCRITURA if metodo == "PUT" else TIMEOUT_LECTURA
+        tope = TIMEOUT_ESCRITURA if metodo in ("PUT", "MOVE", "COPY") else TIMEOUT_LECTURA
         return super()._abrir(metodo, rel, data, headers, min(timeout, tope))
 
     @staticmethod

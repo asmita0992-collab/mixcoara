@@ -107,6 +107,9 @@ CAMBIOS = [
         "o (2) integrar los archivos ya cifrados dentro de la bóveda WebDAV abierta (local.gcm + local.key.gcm) para explorarlos y descargarlos directamente desde WebDAV.",
         "Soporte completo en listado, descarga, restauración y reportes de bóveda WebDAV para archivos integrados desde bóvedas locales (local.gcm), "
         "además de mostrar el detalle de elementos omitidos en los resúmenes de transferencia.",
+        "Cambio de directorio de una bóveda cifrada sin volver a cifrar los archivos (Windows y Android, tanto local como en la nube WebDAV): "
+        "desde Configuración se puede mover o renombrar la carpeta raíz de la bóveda local (instantáneo en la misma unidad o copia verificada + limpieza si cambia de unidad) "
+        "y mover el directorio raíz de la bóveda en WebDAV mediante MOVE (con respaldo COPY+DELETE y soporte de rutas anidadas), actualizando automáticamente la conexión guardada y la lista de recientes.",
     ]),
     ("3.1.0", "24-12-2026", [
         "Administrador de archivos integrado en bóvedas locales y WebDAV (Windows y Android): "

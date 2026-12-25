@@ -292,6 +292,10 @@ def regenerate_recovery_key(session_id: str, current_pass: str) -> BridgeRespons
     return _parse_bridge(bridge.regenerar_clave_recuperacion(session_id, current_pass))
 
 
+def move_cloud_vault(session_id: str, new_folder: str) -> BridgeResponse:
+    return _parse_bridge(bridge.mover_boveda_nube(session_id, new_folder))
+
+
 def read_logs(max_lines: int = 300) -> BridgeResponse:
     return _parse_bridge(bridge.leer_registro(max_lines))
 

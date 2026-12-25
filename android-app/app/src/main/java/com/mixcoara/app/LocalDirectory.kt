@@ -229,6 +229,49 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
             }
         }
     }
+    fun relocate(newParent: String, newName: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        val current = mutable.value
+        if (current.busy || current.session.isBlank()) return
+        val parentClean = newParent.trim()
+        val nameClean = newName.trim()
+        if (parentClean.isEmpty() || nameClean.isEmpty()) {
+            reportError("Indica la carpeta de destino y el nombre de la bóveda.")
+            return
+        }
+        mutable.update { it.copy(busy = true, error = "", message = "", phase = "Moviendo bóveda local sin recifrar") }
+        viewModelScope.launch {
+            try {
+                val data = withContext(Dispatchers.IO) {
+                    call(
+                        "relocate",
+                        JSONObject()
+                            .put("sid", current.session)
+                            .put("new_parent", parentClean)
+                            .put("new_name", nameClean),
+                    )
+                }
+                val oldPath = data.optString("old_path", current.path)
+                val newPath = data.getString("path")
+                val updatedRecents = recentPaths().filterNot { it == oldPath }.toSet() + newPath
+                recent.edit().putStringSet("paths", updatedRecents).apply()
+                VaultBiometrics.remove(getApplication(), VaultBiometrics.localScope(oldPath))
+                mutable.update {
+                    it.copy(
+                        path = newPath,
+                        biometric = false,
+                        busy = false,
+                        phase = "",
+                        message = "Directorio de la bóveda cambiado sin recifrar a:\n$newPath",
+                    )
+                }
+                onDone(true, newPath)
+            } catch (e: Exception) {
+                val err = e.message ?: "No se pudo mover la bóveda local."
+                mutable.update { it.copy(busy = false, phase = "", error = err) }
+                onDone(false, err)
+            }
+        }
+    }
     fun createFolder(name: String) {
         val current = mutable.value
         if (current.busy || current.session.isBlank()) return
@@ -429,7 +472,7 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
 }
 
 /** Solo se resuelve el proveedor local primary, nunca un content:// arbitrario. */
-private fun localTreePath(uri: Uri): String {
+internal fun localTreePath(uri: Uri): String {
     require(uri.authority == "com.android.externalstorage.documents") { "Selecciona una carpeta del almacenamiento interno, no un proveedor en la nube." }
     val id = DocumentsContract.getTreeDocumentId(uri)
     val parts = id.split(":", limit = 2)
