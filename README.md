@@ -91,6 +91,7 @@ powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 - Revisión previa asíncrona y cancelable con progreso en vivo al seleccionar carpetas grandes (Windows y Android).
 - Windows: renderizado progresivo no bloqueante en lotes de 50 elementos en los exploradores, selectores múltiples y selector de carpetas (con filtro rápido).
 - Android: acceso directo a carpetas del almacenamiento interno al subir a WebDAV sin copiarlas previamente a `.temporales`, y respaldo SAF iterativo en lotes de 50 archivos.
+- Windows: corregida condición de carrera en la ventana «Mapeando selección…» (re-entrancia en la cola de UI durante `CTkToplevel.__init__` y cierre/liberación de foco garantizado) que podía dejarla abierta tras finalizar la operación.
 
 ### Cambios anteriores (v3.1.1 · 24-12-2026)
 

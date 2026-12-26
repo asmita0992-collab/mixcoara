@@ -1331,7 +1331,10 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None, en
                     if err: r.item("ERROR","","","",0,err)
                     r.cerrar("CANCELADO" if op["cancel"] else ("ERROR" if err else "COMPLETADO"),err)
                 except Exception: pass
-            op["phase"]="Finalizado";s["busy"]=False;op["finished"]=True
+            with _guard:
+                op["phase"]="Finalizado"
+                s["busy"]=False
+                op["finished"]=True
     threading.Thread(target=run,daemon=True).start()
     return {"operation":oid}
 

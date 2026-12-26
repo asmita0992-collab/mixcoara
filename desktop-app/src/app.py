@@ -107,6 +107,7 @@ class MixcoaraDesktopApp(ctk.CTk):
 
         # Cola thread-safe para actualizar la UI desde hilos de fondo
         self._ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._draining_ui: bool = False
         self._closing: bool = False
 
         # Referencias UI
@@ -126,19 +127,23 @@ class MixcoaraDesktopApp(ctk.CTk):
             self._ui_queue.put(fn)
 
     def _drain_ui_queue(self) -> None:
-        if self._closing:
+        if self._closing or self._draining_ui:
             return
+        self._draining_ui = True
         try:
-            while True:
-                fn = self._ui_queue.get_nowait()
+            while not self._closing:
+                try:
+                    fn = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
                 try:
                     fn()
                 except Exception as exc:
                     backend.log_error("ui_callback_error", exc=exc)
-        except queue.Empty:
-            pass
-        if not self._closing:
-            self.after(30, self._drain_ui_queue)
+        finally:
+            self._draining_ui = False
+            if not self._closing:
+                self.after(30, self._drain_ui_queue)
 
     # ------------------------------------------------------------------
     # Recursos gráficos

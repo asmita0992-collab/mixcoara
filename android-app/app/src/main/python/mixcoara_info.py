@@ -101,6 +101,7 @@ CAMBIOS = [
         "Revisión previa asíncrona y cancelable con progreso en vivo (archivos y carpetas mapeados) al seleccionar carpetas grandes en Windows y Android.",
         "Windows: renderizado progresivo no bloqueante en lotes de 50 elementos en los exploradores, selectores múltiples y selector de subcarpetas (con filtro rápido) para evitar que el programa se trabe o deje de responder.",
         "Android: acceso directo al almacenamiento interno al seleccionar carpetas para WebDAV sin copiar todo el directorio a temporales antes de iniciar, y respaldo SAF iterativo en lotes de 50 archivos.",
+        "Windows: corregida condición de carrera en la ventana «Mapeando selección…» (re-entrancia durante la creación del diálogo CTkToplevel en CustomTkinter y liberación atómica de estado/foco) que podía dejarla abierta y bloqueando la interfaz tras completarse la importación o subida.",
     ]),
     ("3.1.1", "24-12-2026", [
         "Importación y subida resiliente ante elementos ya existentes (Windows y Android, bóvedas locales y WebDAV): "

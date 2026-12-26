@@ -310,6 +310,7 @@ class BaseModal(ctk.CTkToplevel):
     ) -> None:
         super().__init__(master)
         self.theme = theme
+        self._closed = False
         self.title(title)
         self.configure(fg_color=theme.background)
         if not resizable:
@@ -332,7 +333,7 @@ class BaseModal(ctk.CTkToplevel):
 
     def _focus_modal(self) -> None:
         try:
-            if not self.winfo_exists():
+            if self._closed or not self.winfo_exists():
                 return
             if getattr(self, "_windows_set_titlebar_color_called", False):
                 self.after(20, self._focus_modal)
@@ -344,6 +345,14 @@ class BaseModal(ctk.CTkToplevel):
             self.focus_force()
         except Exception:
             pass
+
+    def destroy(self) -> None:
+        self._closed = True
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        super().destroy()
 
 
 class MessageModal(BaseModal):
@@ -631,6 +640,8 @@ class ProgressModal(BaseModal):
         self._on_cancel()
 
     def update_webdav(self, p: dict) -> None:
+        if self._closed or not self.winfo_exists():
+            return
         phase = p.get("fase") or "Transfiriendo…"
         current = p.get("actual") or ""
         state = p.get("estado") or ""
@@ -686,6 +697,8 @@ class ProgressModal(BaseModal):
         self.stats_lbl.configure(text="  |  ".join(parts))
 
     def update_local(self, p: dict) -> None:
+        if self._closed or not self.winfo_exists():
+            return
         phase = p.get("phase") or "Procesando bóveda local"
         current = p.get("current") or ""
         stage = p.get("stage") or ""
@@ -735,10 +748,19 @@ class ProgressModal(BaseModal):
         self.stats_lbl.configure(text="  |  ".join(parts))
 
     def safe_close(self) -> None:
+        self._closed = True
         try:
-            if self._indeterminate:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
+            if self._indeterminate and self.bar.winfo_exists():
                 self.bar.stop()
-            self.destroy()
+        except Exception:
+            pass
+        try:
+            if self.winfo_exists():
+                self.destroy()
         except Exception:
             pass
 

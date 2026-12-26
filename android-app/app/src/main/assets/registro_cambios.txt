@@ -10,6 +10,7 @@
 - Revisión previa asíncrona y cancelable con progreso en vivo al seleccionar carpetas grandes (Windows y Android).
 - Windows: renderizado progresivo no bloqueante en lotes de 50 elementos en los exploradores, selectores múltiples y selector de carpetas (con buscador) para evitar bloqueos («No responde»).
 - Android: acceso directo a carpetas del almacenamiento interno al subir a WebDAV sin copiarlas previamente a temporales, y respaldo SAF iterativo en lotes de 50 archivos.
+- Windows: corregida condición de carrera en el diálogo «Mapeando selección…» (re-entrancia en la cola de UI al construir CTkToplevel) que podía dejarlo abierto en «Preparando… / Iniciando…» aun después de terminar la operación.
 
 [3.1.1 | 24-12-2026]
 - Importación y subida resiliente ante elementos ya existentes (Windows y Android, bóvedas locales y WebDAV): antes de iniciar se revisan los duplicados, se informa cuáles ya existen y se omiten sin detener el resto de la operación, fusionando carpetas existentes de forma segura.

@@ -1750,7 +1750,25 @@ class LocalTab(ctk.CTkFrame):
             "done": False,
             "cancelled": False,
             "modal": None,
+            "timer_id": None,
+            "last_progress": None,
+            "polls": 0,
         }
+
+        def _cancel_timer() -> None:
+            tid = check_state.get("timer_id")
+            check_state["timer_id"] = None
+            if tid:
+                try:
+                    self.after_cancel(tid)
+                except Exception:
+                    pass
+
+        def _close_check_modal() -> None:
+            modal_ref: Optional[ProgressModal] = check_state.get("modal")
+            check_state["modal"] = None
+            if modal_ref is not None:
+                modal_ref.safe_close()
 
         def _cancel_check() -> None:
             check_state["cancelled"] = True
@@ -1760,28 +1778,38 @@ class LocalTab(ctk.CTkFrame):
                     target=lambda: backend.local_dispatch("cancel", {"oid": oid_cur}),
                     daemon=True,
                 ).start()
+            if check_state["done"]:
+                _close_check_modal()
 
         def _open_delayed_modal() -> None:
-            if check_state["done"] or not self.winfo_exists():
+            check_state["timer_id"] = None
+            if check_state["done"] or check_state["cancelled"] or not self.winfo_exists():
                 return
-            check_state["modal"] = ProgressModal(
+            modal = ProgressModal(
                 self.app,
                 self.app.theme,
                 title="Mapeando selección…",
                 on_cancel=_cancel_check,
                 note="Analizando carpetas y archivos en lotes de 50 para no saturar el programa.",
             )
+            # Re-verificar tras construir CTkToplevel (en Windows puede bombear eventos Tk).
+            if check_state["done"] or check_state["cancelled"] or not self.winfo_exists():
+                modal.safe_close()
+                return
+            check_state["modal"] = modal
+            last_p = check_state.get("last_progress")
+            if isinstance(last_p, dict):
+                modal.update_local(last_p)
 
-        self.after(200, _open_delayed_modal)
+        check_state["timer_id"] = self.after(350, _open_delayed_modal)
 
         def _finish_check(ok_res: bool, data_res: Dict[str, Any], err_msg: str) -> None:
             if check_state["done"]:
                 return
             check_state["done"] = True
-            modal_ref: Optional[ProgressModal] = check_state.get("modal")
-            check_state["modal"] = None
-            if modal_ref is not None:
-                modal_ref.safe_close()
+            _cancel_timer()
+            had_modal = check_state.get("modal") is not None
+            _close_check_modal()
             self._busy_local = False
             self.app.set_busy(False)
             self.app.set_status("")
@@ -1795,30 +1823,39 @@ class LocalTab(ctk.CTkFrame):
             result_obj = data_res.get("result") or {}
             existing = list(result_obj.get("existing") or [])
             new_files = int(result_obj.get("new_files") or 0)
-            if not existing:
-                self._start_local_op(
-                    "import",
-                    source=source,
-                    sources=sources,
+
+            def _continue_after_check() -> None:
+                if not self.winfo_exists():
+                    return
+                if not existing:
+                    self._start_local_op(
+                        "import",
+                        source=source,
+                        sources=sources,
+                        delete_source=delete_source,
+                        delete_skipped=False,
+                    )
+                    return
+                names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
+                ExistingItemsModal(
+                    self.app,
+                    self.app.theme,
+                    existing_names=names,
+                    new_files=new_files,
                     delete_source=delete_source,
-                    delete_skipped=False,
+                    on_proceed=lambda del_skip: self._start_local_op(
+                        "import",
+                        source=source,
+                        sources=sources,
+                        delete_source=delete_source,
+                        delete_skipped=del_skip,
+                    ),
                 )
-                return
-            names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
-            ExistingItemsModal(
-                self.app,
-                self.app.theme,
-                existing_names=names,
-                new_files=new_files,
-                delete_source=delete_source,
-                on_proceed=lambda del_skip: self._start_local_op(
-                    "import",
-                    source=source,
-                    sources=sources,
-                    delete_source=delete_source,
-                    delete_skipped=del_skip,
-                ),
-            )
+
+            if had_modal:
+                self.app.after(15, _continue_after_check)
+            else:
+                _continue_after_check()
 
         def _poll_check(oid_val: str) -> None:
             if check_state["done"]:
@@ -1833,6 +1870,7 @@ class LocalTab(ctk.CTkFrame):
                     if not ok_p:
                         _finish_check(False, {}, pmsg)
                         return
+                    check_state["last_progress"] = pdata
                     modal_ref: Optional[ProgressModal] = check_state.get("modal")
                     if modal_ref is not None:
                         modal_ref.update_local(pdata)
@@ -1846,7 +1884,9 @@ class LocalTab(ctk.CTkFrame):
                             check_state["cancelled"] = True
                         _finish_check(not bool(err), pdata, err)
                     else:
-                        self.app.after(150, lambda: _poll_check(oid_val))
+                        check_state["polls"] = int(check_state.get("polls") or 0) + 1
+                        delay_ms = 40 if check_state["polls"] <= 2 else 150
+                        self.app.after(delay_ms, lambda: _poll_check(oid_val))
 
                 self.app.run_on_ui(_poll_ui)
 
