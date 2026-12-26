@@ -2,8 +2,8 @@
 # Información de versión de Mixcoara.exe (generada desde mixcoara_info.VERSION)
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 1, 1, 0),
-    prodvers=(3, 1, 1, 0),
+    filevers=(3, 2, 0, 0),
+    prodvers=(3, 2, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -19,12 +19,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Mixcoara'),
             StringStruct('FileDescription', 'Mixcoara - Bóveda cifrada local y WebDAV'),
-            StringStruct('FileVersion', '3.1.1'),
+            StringStruct('FileVersion', '3.2.0'),
             StringStruct('InternalName', 'Mixcoara'),
             StringStruct('LegalCopyright', 'Mixcoara'),
             StringStruct('OriginalFilename', 'Mixcoara.exe'),
             StringStruct('ProductName', 'Mixcoara'),
-            StringStruct('ProductVersion', '3.1.1')
+            StringStruct('ProductVersion', '3.2.0')
           ]
         )
       ]

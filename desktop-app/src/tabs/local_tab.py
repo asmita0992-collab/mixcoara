@@ -283,6 +283,9 @@ class _LocalMultiImportModal(BaseModal):
         super().__init__(master, app.theme, title, width=560, height=490)
         theme = app.theme
         self._selected: List[str] = []
+        self._size_cache: Dict[str, int] = {}
+        self._render_gen: int = 0
+        self._preview_limit: int = 50
 
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)
@@ -317,6 +320,8 @@ class _LocalMultiImportModal(BaseModal):
 
         def _clear() -> None:
             self._selected.clear()
+            self._size_cache.clear()
+            self._preview_limit = 50
             _render_list()
 
         make_secondary_button(
@@ -342,30 +347,31 @@ class _LocalMultiImportModal(BaseModal):
 
         def _remove_idx(idx: int) -> None:
             if 0 <= idx < len(self._selected):
-                self._selected.pop(idx)
+                removed = self._selected.pop(idx)
+                self._size_cache.pop(removed, None)
                 _render_list()
 
-        def _render_list() -> None:
-            for child in list_scroll.winfo_children():
-                child.destroy()
-            total_bytes = 0
-            if not self._selected:
-                ctk.CTkLabel(
-                    list_scroll,
-                    text="Ningún archivo seleccionado todavía.\nPulsa «Seleccionar archivos…» para elegir varios a la vez.",
-                    text_color=theme.on_surface_variant,
-                    font=font_small(12),
-                    justify="center",
-                ).pack(pady=48)
-                summary_lbl.configure(text="0 archivos")
-                return
-            for idx, fpath in enumerate(self._selected):
+        def _file_size(fpath: str) -> int:
+            if fpath not in self._size_cache:
                 p = Path(fpath)
                 try:
-                    sz = p.stat().st_size if p.is_file() else 0
+                    self._size_cache[fpath] = p.stat().st_size if p.is_file() else 0
                 except OSError:
-                    sz = 0
-                total_bytes += sz
+                    self._size_cache[fpath] = 0
+            return self._size_cache[fpath]
+
+        def _render_batch(start_idx: int, end_limit: int, gen: int, more_ref: List[Optional[ctk.CTkFrame]]) -> None:
+            if gen != self._render_gen or not self.winfo_exists() or not list_scroll.winfo_exists():
+                return
+            if more_ref[0] is not None and more_ref[0].winfo_exists():
+                more_ref[0].destroy()
+                more_ref[0] = None
+
+            stop_idx = min(start_idx + 50, end_limit, len(self._selected))
+            for idx in range(start_idx, stop_idx):
+                fpath = self._selected[idx]
+                p = Path(fpath)
+                sz = _file_size(fpath)
                 row_card = make_card(list_scroll, theme)
                 row_card.pack(fill="x", pady=3, padx=2)
                 r = ctk.CTkFrame(row_card, fg_color="transparent")
@@ -397,9 +403,46 @@ class _LocalMultiImportModal(BaseModal):
                     command=lambda i=idx: _remove_idx(i),
                 ).pack(side="right", padx=(8, 0))
 
+            if stop_idx < min(end_limit, len(self._selected)):
+                self.after(8, lambda: _render_batch(stop_idx, end_limit, gen, more_ref))
+            elif stop_idx < len(self._selected):
+                rem = len(self._selected) - stop_idx
+                mf = ctk.CTkFrame(list_scroll, fg_color="transparent")
+                mf.pack(fill="x", pady=(6, 4), padx=2)
+                more_ref[0] = mf
+
+                def _load_more() -> None:
+                    self._preview_limit = stop_idx + 50
+                    _render_batch(stop_idx, self._preview_limit, gen, more_ref)
+
+                make_secondary_button(
+                    mf,
+                    theme,
+                    text=f"Mostrar siguientes {min(50, rem)} archivos (faltan {rem})…",
+                    height=32,
+                    command=_load_more,
+                ).pack(fill="x")
+
+        def _render_list() -> None:
+            self._render_gen += 1
+            gen = self._render_gen
+            for child in list_scroll.winfo_children():
+                child.destroy()
+            if not self._selected:
+                ctk.CTkLabel(
+                    list_scroll,
+                    text="Ningún archivo seleccionado todavía.\nPulsa «Seleccionar archivos…» para elegir varios a la vez.",
+                    text_color=theme.on_surface_variant,
+                    font=font_small(12),
+                    justify="center",
+                ).pack(pady=48)
+                summary_lbl.configure(text="0 archivos")
+                return
+            total_bytes = sum(_file_size(fp) for fp in self._selected)
             summary_lbl.configure(
                 text=f"{len(self._selected)} archivo(s) · {format_bytes(total_bytes)}"
             )
+            _render_batch(0, max(50, self._preview_limit), gen, [None])
 
         _render_list()
 
@@ -546,6 +589,9 @@ class _LocalExportModal(BaseModal):
 
 
 class LocalTab(ctk.CTkFrame):
+    _UI_BATCH_SIZE = 50
+    _UI_AUTO_LIMIT = 200
+
     def __init__(self, master, app: "MixcoaraDesktopApp") -> None:
         super().__init__(master, fg_color=app.theme.background, corner_radius=0)
         self.app = app
@@ -553,6 +599,7 @@ class LocalTab(ctk.CTkFrame):
         self._busy_local = False
         self._active_op_id = ""
         self._progress_modal: Optional[ProgressModal] = None
+        self._list_render_gen: int = 0
         self._sel = ExplorerSelectionController(
             self.app.local_selected_ids, on_change=self._refresh_selection_bar
         )
@@ -1249,6 +1296,8 @@ class LocalTab(ctk.CTkFrame):
         holder = getattr(self, "_local_list_holder", None)
         if holder is None or not holder.winfo_exists():
             return
+        self._list_render_gen += 1
+        gen = self._list_render_gen
         for child in holder.winfo_children():
             child.destroy()
         theme = self.app.theme
@@ -1276,8 +1325,54 @@ class LocalTab(ctk.CTkFrame):
             ).pack(pady=(0, 22))
             return
 
-        for item in entries:
-            self._render_local_item(holder, item, show_rel=is_search)
+        more_holder: List[Optional[ctk.CTkFrame]] = [None]
+
+        def _render_chunk(start_idx: int, limit_idx: int) -> None:
+            if gen != self._list_render_gen or not self.winfo_exists() or not holder.winfo_exists():
+                return
+            if more_holder[0] is not None and more_holder[0].winfo_exists():
+                more_holder[0].destroy()
+                more_holder[0] = None
+
+            end_idx = min(start_idx + self._UI_BATCH_SIZE, limit_idx, len(entries))
+            for item in entries[start_idx:end_idx]:
+                self._render_local_item(holder, item, show_rel=is_search)
+
+            if end_idx < min(limit_idx, len(entries)):
+                self.after(8, lambda: _render_chunk(end_idx, limit_idx))
+            elif end_idx < len(entries):
+                remaining = len(entries) - end_idx
+                footer = make_card(holder, theme, alt=True)
+                footer.pack(fill="x", pady=(8, 6))
+                more_holder[0] = footer
+                f_row = ctk.CTkFrame(footer, fg_color="transparent")
+                f_row.pack(fill="x", padx=14, pady=10)
+                ctk.CTkLabel(
+                    f_row,
+                    text=f"Mostrando {end_idx} de {len(entries)} elementos (en lotes de {self._UI_BATCH_SIZE})",
+                    text_color=theme.on_surface_variant,
+                    font=font_small(12),
+                    anchor="w",
+                ).pack(side="left", fill="x", expand=True)
+                if remaining > self._UI_BATCH_SIZE:
+                    make_secondary_button(
+                        f_row,
+                        theme,
+                        text=f"Mostrar {min(250, remaining)} más",
+                        height=32,
+                        width=145,
+                        command=lambda: _render_chunk(end_idx, end_idx + 250),
+                    ).pack(side="right", padx=(6, 0))
+                make_primary_button(
+                    f_row,
+                    theme,
+                    text=f"Mostrar {min(self._UI_BATCH_SIZE, remaining)} más",
+                    height=32,
+                    width=145,
+                    command=lambda: _render_chunk(end_idx, end_idx + self._UI_BATCH_SIZE),
+                ).pack(side="right")
+
+        _render_chunk(0, self._UI_AUTO_LIMIT)
 
     def _render_local_item(self, parent: ctk.CTkFrame, item: Dict[str, Any], show_rel: bool = False) -> None:
         theme = self.app.theme
@@ -1644,59 +1739,147 @@ class LocalTab(ctk.CTkFrame):
         delete_source: bool = False,
     ) -> None:
         sid = self.app.local_session_id
-        if not sid or self._busy_local:
+        if not sid or self._busy_local or self.app.is_busy():
             return
-        self.app.set_status("Revisando elementos existentes…")
+        self._busy_local = True
+        self.app.set_busy(True)
+        self.app.set_status("Mapeando selección en lotes de 50…")
 
-        def _worker() -> None:
+        check_state: Dict[str, Any] = {
+            "oid": "",
+            "done": False,
+            "cancelled": False,
+            "modal": None,
+        }
+
+        def _cancel_check() -> None:
+            check_state["cancelled"] = True
+            oid_cur = str(check_state.get("oid") or "")
+            if oid_cur:
+                threading.Thread(
+                    target=lambda: backend.local_dispatch("cancel", {"oid": oid_cur}),
+                    daemon=True,
+                ).start()
+
+        def _open_delayed_modal() -> None:
+            if check_state["done"] or not self.winfo_exists():
+                return
+            check_state["modal"] = ProgressModal(
+                self.app,
+                self.app.theme,
+                title="Mapeando selección…",
+                on_cancel=_cancel_check,
+                note="Analizando carpetas y archivos en lotes de 50 para no saturar el programa.",
+            )
+
+        self.after(200, _open_delayed_modal)
+
+        def _finish_check(ok_res: bool, data_res: Dict[str, Any], err_msg: str) -> None:
+            if check_state["done"]:
+                return
+            check_state["done"] = True
+            modal_ref: Optional[ProgressModal] = check_state.get("modal")
+            check_state["modal"] = None
+            if modal_ref is not None:
+                modal_ref.safe_close()
+            self._busy_local = False
+            self.app.set_busy(False)
+            self.app.set_status("")
+
+            if check_state["cancelled"] or bool(data_res.get("cancel")):
+                return
+            if not ok_res:
+                MessageModal(self.app, self.app.theme, "No se pudo revisar el origen", err_msg, is_error=True)
+                return
+
+            result_obj = data_res.get("result") or {}
+            existing = list(result_obj.get("existing") or [])
+            new_files = int(result_obj.get("new_files") or 0)
+            if not existing:
+                self._start_local_op(
+                    "import",
+                    source=source,
+                    sources=sources,
+                    delete_source=delete_source,
+                    delete_skipped=False,
+                )
+                return
+            names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
+            ExistingItemsModal(
+                self.app,
+                self.app.theme,
+                existing_names=names,
+                new_files=new_files,
+                delete_source=delete_source,
+                on_proceed=lambda del_skip: self._start_local_op(
+                    "import",
+                    source=source,
+                    sources=sources,
+                    delete_source=delete_source,
+                    delete_skipped=del_skip,
+                ),
+            )
+
+        def _poll_check(oid_val: str) -> None:
+            if check_state["done"]:
+                return
+
+            def _poll_worker() -> None:
+                ok_p, pdata, pmsg = backend.local_dispatch("poll", {"oid": oid_val})
+
+                def _poll_ui() -> None:
+                    if check_state["done"]:
+                        return
+                    if not ok_p:
+                        _finish_check(False, {}, pmsg)
+                        return
+                    modal_ref: Optional[ProgressModal] = check_state.get("modal")
+                    if modal_ref is not None:
+                        modal_ref.update_local(pdata)
+                    if pdata.get("finished"):
+                        threading.Thread(
+                            target=lambda: backend.local_dispatch("forget", {"oid": oid_val}),
+                            daemon=True,
+                        ).start()
+                        err = str(pdata.get("error") or "")
+                        if bool(pdata.get("cancel")):
+                            check_state["cancelled"] = True
+                        _finish_check(not bool(err), pdata, err)
+                    else:
+                        self.app.after(150, lambda: _poll_check(oid_val))
+
+                self.app.run_on_ui(_poll_ui)
+
+            threading.Thread(target=_poll_worker, daemon=True).start()
+
+        def _launch_worker() -> None:
             payload: Dict[str, Any] = {
                 "sid": sid,
+                "kind": "check_import",
                 "source": source,
                 "parent": self.app.local_parent,
             }
             if sources:
                 payload["sources"] = sources
             try:
-                ok, data, msg = backend.local_dispatch("check_import", payload)
+                ok_s, sdata, smsg = backend.local_dispatch("start", payload)
             except Exception as exc:
                 backend.log_error("local_check_import_error", exc=exc)
-                ok, data, msg = False, {}, str(exc)
+                ok_s, sdata, smsg = False, {}, str(exc)
 
-            def _ui() -> None:
-                self.app.set_status("")
-                if not ok:
-                    MessageModal(self.app, self.app.theme, "No se pudo revisar el origen", msg, is_error=True)
+            def _after_start() -> None:
+                if not ok_s:
+                    _finish_check(False, {}, smsg)
                     return
-                existing = list(data.get("existing") or [])
-                new_files = int(data.get("new_files") or 0)
-                if not existing:
-                    self._start_local_op(
-                        "import",
-                        source=source,
-                        sources=sources,
-                        delete_source=delete_source,
-                        delete_skipped=False,
-                    )
-                    return
-                names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
-                ExistingItemsModal(
-                    self.app,
-                    self.app.theme,
-                    existing_names=names,
-                    new_files=new_files,
-                    delete_source=delete_source,
-                    on_proceed=lambda del_skip: self._start_local_op(
-                        "import",
-                        source=source,
-                        sources=sources,
-                        delete_source=delete_source,
-                        delete_skipped=del_skip,
-                    ),
-                )
+                oid_val = str(sdata.get("operation") or "")
+                check_state["oid"] = oid_val
+                if check_state["cancelled"] and oid_val:
+                    _cancel_check()
+                _poll_check(oid_val)
 
-            self.app.run_on_ui(_ui)
+            self.app.run_on_ui(_after_start)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_launch_worker, daemon=True).start()
 
     def _open_send_to_cloud(self) -> None:
         sid = self.app.local_session_id

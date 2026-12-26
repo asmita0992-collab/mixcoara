@@ -128,6 +128,22 @@ def check_upload_existing(
     )
 
 
+def start_check_upload_existing(
+    session_id: str,
+    local_paths: List[str],
+    target_dir_id: str = "",
+    op_id: str = "",
+) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.iniciar_comprobacion_subida(
+            session_id,
+            json.dumps(local_paths, ensure_ascii=False),
+            target_dir_id,
+            op_id or new_op_id(),
+        )
+    )
+
+
 def upload_file(
     session_id: str,
     local_path: str,

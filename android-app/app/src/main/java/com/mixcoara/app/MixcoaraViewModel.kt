@@ -628,19 +628,83 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
     ) {
         val sessionId = _state.value.sessionId ?: return
         val targetDir = currentDirectoryId()
-        _state.update { it.copy(busy = true, message = "Revisando elementos existentes…") }
+        val opId = UUID.randomUUID().toString()
+        synchronized(localCancellation) {
+            localCancellation.remove(opId)
+        }
+        _state.update {
+            it.copy(
+                activeProgress = TransferProgress(opId = opId, phase = "Mapeando selección"),
+                error = null,
+            )
+        }
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                val arr = JSONArray()
-                paths.forEach { arr.put(it) }
-                bridge.checkUploadExisting(sessionId, arr.toString(), targetDir)
+            var checkData: JSONObject? = null
+            var wasCancelled = false
+            try {
+                val startRes = withContext(Dispatchers.IO) {
+                    val arr = JSONArray()
+                    paths.forEach { p -> arr.put(p) }
+                    runCatching { bridge.startCheckUploadExisting(sessionId, arr.toString(), targetDir, opId) }.getOrNull()
+                }
+                if (startRes == null || !startRes.ok) {
+                    _state.update { it.copy(activeProgress = null) }
+                    onProceed(false)
+                    return@launch
+                }
+                var failures = 0
+                while (isActive) {
+                    val localCanc = synchronized(localCancellation) { localCancellation.remove(opId) }
+                    if (localCanc) {
+                        wasCancelled = true
+                        withContext(Dispatchers.IO) { runCatching { bridge.cancelOperation(opId) } }
+                        break
+                    }
+                    delay(150)
+                    val poll = withContext(Dispatchers.IO) { runCatching { bridge.pollProgress(opId) }.getOrNull() }
+                    if (poll == null || !poll.ok || poll.data == null) {
+                        failures++
+                        if (failures >= 8) break
+                        continue
+                    }
+                    failures = 0
+                    val p = poll.data
+                    val isDone = p.optBoolean("terminado")
+                    val isCanc = p.optBoolean("cancelado")
+                    val phase = p.optString("fase").ifBlank { "Mapeando selección" }
+                    val currentItem = p.optString("actual")
+                    _state.update {
+                        it.copy(
+                            activeProgress = TransferProgress(
+                                opId = opId,
+                                phase = phase,
+                                state = p.optString("estado"),
+                                currentItem = currentItem,
+                                filesDone = p.optInt("archivos_hechos"),
+                                foldersDone = p.optInt("carpetas_hechas"),
+                                elapsedSec = p.optDouble("transcurrido", 0.0),
+                                isCancelled = isCanc,
+                                isFinished = isDone,
+                            ),
+                        )
+                    }
+                    if (isDone) {
+                        wasCancelled = isCanc
+                        if (parseProgressError(p) == null) {
+                            checkData = p.optJSONObject("resultado")
+                        }
+                        break
+                    }
+                }
+            } finally {
+                _state.update { it.copy(activeProgress = null) }
             }
-            _state.update { it.copy(busy = false, message = "") }
-            if (!res.ok || res.data == null) {
+            if (wasCancelled) return@launch
+            if (checkData == null) {
                 onProceed(false)
                 return@launch
             }
-            val existingArr = res.data.optJSONArray("existing")
+            val existingArr = checkData.optJSONArray("existing")
             val existingNames = buildList {
                 if (existingArr != null) {
                     for (i in 0 until existingArr.length()) {
@@ -650,7 +714,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             }
-            val newFiles = res.data.optInt("new_files", 0)
+            val newFiles = checkData.optInt("new_files", 0)
             if (existingNames.isEmpty()) {
                 onProceed(false)
             } else {
@@ -698,6 +762,13 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun uploadPickedFile(uri: Uri, verify: Boolean, deleteSource: Boolean = false) {
+        if (storageIsAuthorized()) {
+            val directFile = runCatching { localFilePath(uri) }.getOrNull()
+            if (!directFile.isNullOrBlank()) {
+                uploadFile(directFile, verify, deleteSource)
+                return
+            }
+        }
         val sessionId = _state.value.sessionId ?: return
         val targetDir = currentDirectoryId()
         var stagedFile: File? = null
@@ -781,6 +852,13 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun uploadPickedFolder(uri: Uri, verify: Boolean, deleteSource: Boolean = false) {
+        if (storageIsAuthorized()) {
+            val directFolder = runCatching { localTreePath(uri) }.getOrNull()
+            if (!directFolder.isNullOrBlank()) {
+                uploadFolder(directFolder, verify, deleteSource)
+                return
+            }
+        }
         val sessionId = _state.value.sessionId ?: return
         val targetDir = currentDirectoryId()
         var stagingRoot: File? = null
@@ -1459,43 +1537,93 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
         val rootName = safeSegment(tree.name ?: "carpeta")
         val stagingRoot = operationStagingDir(opId)
         val destinationRoot = File(stagingRoot, rootName)
-        var copiedFiles = 0
+        if (!destinationRoot.mkdirs()) {
+            throw IOException("No se pudo preparar el directorio temporal para la carpeta.")
+        }
 
-        fun copyNode(node: DocumentFile, destination: File) {
+        val resolver = getApplication<Application>().contentResolver
+        val dirStack = ArrayDeque<Pair<DocumentFile, File>>()
+        dirStack.addLast(tree to destinationRoot)
+        val mappedFiles = mutableListOf<Triple<DocumentFile, File, String>>()
+        var mappedDirs = 1
+
+        // Fase 1: mapeo iterativo ligero sin recursión profunda
+        while (dirStack.isNotEmpty()) {
             ensureNotCancelled(opId)
-            val name = safeSegment(node.name ?: "sin_nombre")
-            if (node.isDirectory) {
-                val folder = File(destination, name)
-                if (!folder.exists() && !folder.mkdirs()) {
-                    throw IOException("No se pudo crear carpeta temporal: ${folder.absolutePath}")
+            val (curNode, curDest) = dirStack.removeLast()
+            val children = curNode.listFiles().sortedBy { (it.name ?: "").lowercase() }
+            val subDirs = mutableListOf<Pair<DocumentFile, File>>()
+            for (child in children) {
+                ensureNotCancelled(opId)
+                val rawName = child.name ?: continue
+                if (rawName.startsWith(".")) continue
+                val cleanName = safeSegment(rawName)
+                if (child.isDirectory) {
+                    val subFolder = File(curDest, cleanName)
+                    if (!subFolder.exists() && !subFolder.mkdirs()) {
+                        throw IOException("No se pudo crear carpeta temporal: ${subFolder.absolutePath}")
+                    }
+                    mappedDirs++
+                    subDirs.add(child to subFolder)
+                } else if (child.isFile) {
+                    mappedFiles.add(Triple(child, File(curDest, cleanName), cleanName))
                 }
-                node.listFiles().forEach { copyNode(it, folder) }
-            } else if (node.isFile) {
-                val resolver = getApplication<Application>().contentResolver
+                val seen = mappedFiles.size + mappedDirs
+                if (seen == 1 || seen % 50 == 0) {
+                    val batchMap = ((seen - 1) / 50) + 1
+                    _state.update {
+                        it.copy(
+                            activeProgress =
+                                it.activeProgress?.copy(
+                                    phase = "Mapeando carpeta",
+                                    state = "lote $batchMap (${mappedFiles.size} arch, $mappedDirs carp)",
+                                    currentItem = cleanName,
+                                    filesDone = mappedFiles.size,
+                                    foldersDone = mappedDirs,
+                                ),
+                        )
+                    }
+                    if (seen % 50 == 0) Thread.sleep(2)
+                }
+            }
+            for (i in subDirs.indices.reversed()) {
+                dirStack.addLast(subDirs[i])
+            }
+        }
+
+        if (mappedFiles.isEmpty() && mappedDirs <= 1) {
+            throw IOException("La carpeta seleccionada está vacía.")
+        }
+
+        // Fase 2: preparación en lotes de 50 archivos
+        val batchSize = 50
+        val totalBatches = ((mappedFiles.size + batchSize - 1) / batchSize).coerceAtLeast(1)
+        var copiedFiles = 0
+        for (offset in mappedFiles.indices step batchSize) {
+            ensureNotCancelled(opId)
+            val end = (offset + batchSize).coerceAtMost(mappedFiles.size)
+            val batchNum = (offset / batchSize) + 1
+            for (idx in offset until end) {
+                ensureNotCancelled(opId)
+                val (fileNode, outFile, cleanName) = mappedFiles[idx]
                 _state.update {
                     it.copy(
                         activeProgress =
                             it.activeProgress?.copy(
                                 phase = "Preparando carpeta",
-                                state = "copiando",
-                                currentItem = name,
+                                state = "copiando lote $batchNum/$totalBatches",
+                                currentItem = cleanName,
+                                filesDone = copiedFiles,
+                                filesTotal = mappedFiles.size,
                             ),
                     )
                 }
-                val outFile = File(destination, name)
-                resolver.openInputStream(node.uri)?.use { input ->
+                resolver.openInputStream(fileNode.uri)?.use { input ->
                     FileOutputStream(outFile).use { output -> input.copyTo(output) }
-                } ?: throw IOException("No se pudo leer: $name")
+                } ?: throw IOException("No se pudo leer: $cleanName")
                 copiedFiles++
             }
-        }
-
-        if (!destinationRoot.mkdirs()) {
-            throw IOException("No se pudo preparar el directorio temporal para la carpeta.")
-        }
-        tree.listFiles().forEach { copyNode(it, destinationRoot) }
-        if (copiedFiles == 0) {
-            throw IOException("La carpeta seleccionada está vacía.")
+            Thread.sleep(3)
         }
         return stagingRoot to destinationRoot
     }

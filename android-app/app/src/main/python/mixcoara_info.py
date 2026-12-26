@@ -5,7 +5,7 @@ mixcoara_info.py - Versión, descripción de la app y registro de cambios.
 Para publicar una versión nueva: sube VERSION y agrega un bloque ARRIBA de CAMBIOS.
 """
 
-VERSION = "3.1.1"
+VERSION = "3.2.0"
 
 DESCRIPCION = [
     ("¿Qué es Mixcoara?",
@@ -93,6 +93,15 @@ DESCRIPCION = [
 
 # El más reciente primero. Formato: (versión, fecha, [cambios])
 CAMBIOS = [
+    ("3.2.0", "25-12-2026", [
+        "Mapeo ligero y procesamiento progresivo en lotes de 50 archivos para carpetas con muchos archivos o subcarpetas (Windows y Android, bóvedas locales y WebDAV): "
+        "recorrido iterativo sin recursión profunda (os.scandir), lectura diferida de metadatos por lote y cifrado/subida/exportación en lotes de 50 archivos.",
+        "Bóvedas locales: guardado incremental atómico del índice cifrado (index.gcm) al completar cada lote de 50 archivos y búsqueda de duplicados en tiempo O(1) sin bloquear el candado global.",
+        "WebDAV: caché PROPFIND por carpeta remota (evitando miles de peticiones HEAD por archivo), cola acotada por lote de 50 archivos, límite de memoria en partes multipart y cancelación inmediata.",
+        "Revisión previa asíncrona y cancelable con progreso en vivo (archivos y carpetas mapeados) al seleccionar carpetas grandes en Windows y Android.",
+        "Windows: renderizado progresivo no bloqueante en lotes de 50 elementos en los exploradores, selectores múltiples y selector de subcarpetas (con filtro rápido) para evitar que el programa se trabe o deje de responder.",
+        "Android: acceso directo al almacenamiento interno al seleccionar carpetas para WebDAV sin copiar todo el directorio a temporales antes de iniciar, y respaldo SAF iterativo en lotes de 50 archivos.",
+    ]),
     ("3.1.1", "24-12-2026", [
         "Importación y subida resiliente ante elementos ya existentes (Windows y Android, bóvedas locales y WebDAV): "
         "antes de iniciar se revisan los duplicados, se informa cuáles ya existen y se omiten sin detener ni cancelar el resto de la operación, "

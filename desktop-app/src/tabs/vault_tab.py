@@ -25,6 +25,7 @@ from ..widgets import (
     HeroCard,
     MessageModal,
     PasswordEntry,
+    ProgressModal,
     SummaryModal,
     TextPromptModal,
     font_body,
@@ -184,6 +185,9 @@ class _MultiUploadModal(BaseModal):
         super().__init__(master, app.theme, title, width=560, height=520)
         theme = app.theme
         self._selected: List[str] = []
+        self._size_cache: Dict[str, int] = {}
+        self._render_gen: int = 0
+        self._preview_limit: int = 50
 
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)
@@ -218,6 +222,8 @@ class _MultiUploadModal(BaseModal):
 
         def _clear() -> None:
             self._selected.clear()
+            self._size_cache.clear()
+            self._preview_limit = 50
             _render_list()
 
         make_secondary_button(
@@ -243,30 +249,31 @@ class _MultiUploadModal(BaseModal):
 
         def _remove_idx(idx: int) -> None:
             if 0 <= idx < len(self._selected):
-                self._selected.pop(idx)
+                removed = self._selected.pop(idx)
+                self._size_cache.pop(removed, None)
                 _render_list()
 
-        def _render_list() -> None:
-            for child in list_scroll.winfo_children():
-                child.destroy()
-            total_bytes = 0
-            if not self._selected:
-                ctk.CTkLabel(
-                    list_scroll,
-                    text="Ningún archivo seleccionado todavía.\nPulsa «Seleccionar archivos…» para elegir varios a la vez.",
-                    text_color=theme.on_surface_variant,
-                    font=font_small(12),
-                    justify="center",
-                ).pack(pady=46)
-                summary_lbl.configure(text="0 archivos")
-                return
-            for idx, fpath in enumerate(self._selected):
+        def _file_size(fpath: str) -> int:
+            if fpath not in self._size_cache:
                 p = Path(fpath)
                 try:
-                    sz = p.stat().st_size if p.is_file() else 0
+                    self._size_cache[fpath] = p.stat().st_size if p.is_file() else 0
                 except OSError:
-                    sz = 0
-                total_bytes += sz
+                    self._size_cache[fpath] = 0
+            return self._size_cache[fpath]
+
+        def _render_batch(start_idx: int, end_limit: int, gen: int, more_ref: List[Optional[ctk.CTkFrame]]) -> None:
+            if gen != self._render_gen or not self.winfo_exists() or not list_scroll.winfo_exists():
+                return
+            if more_ref[0] is not None and more_ref[0].winfo_exists():
+                more_ref[0].destroy()
+                more_ref[0] = None
+
+            stop_idx = min(start_idx + 50, end_limit, len(self._selected))
+            for idx in range(start_idx, stop_idx):
+                fpath = self._selected[idx]
+                p = Path(fpath)
+                sz = _file_size(fpath)
                 row_card = make_card(list_scroll, theme)
                 row_card.pack(fill="x", pady=3, padx=2)
                 r = ctk.CTkFrame(row_card, fg_color="transparent")
@@ -298,9 +305,46 @@ class _MultiUploadModal(BaseModal):
                     command=lambda i=idx: _remove_idx(i),
                 ).pack(side="right", padx=(8, 0))
 
+            if stop_idx < min(end_limit, len(self._selected)):
+                self.after(8, lambda: _render_batch(stop_idx, end_limit, gen, more_ref))
+            elif stop_idx < len(self._selected):
+                rem = len(self._selected) - stop_idx
+                mf = ctk.CTkFrame(list_scroll, fg_color="transparent")
+                mf.pack(fill="x", pady=(6, 4), padx=2)
+                more_ref[0] = mf
+
+                def _load_more() -> None:
+                    self._preview_limit = stop_idx + 50
+                    _render_batch(stop_idx, self._preview_limit, gen, more_ref)
+
+                make_secondary_button(
+                    mf,
+                    theme,
+                    text=f"Mostrar siguientes {min(50, rem)} archivos (faltan {rem})…",
+                    height=32,
+                    command=_load_more,
+                ).pack(fill="x")
+
+        def _render_list() -> None:
+            self._render_gen += 1
+            gen = self._render_gen
+            for child in list_scroll.winfo_children():
+                child.destroy()
+            if not self._selected:
+                ctk.CTkLabel(
+                    list_scroll,
+                    text="Ningún archivo seleccionado todavía.\nPulsa «Seleccionar archivos…» para elegir varios a la vez.",
+                    text_color=theme.on_surface_variant,
+                    font=font_small(12),
+                    justify="center",
+                ).pack(pady=46)
+                summary_lbl.configure(text="0 archivos")
+                return
+            total_bytes = sum(_file_size(fp) for fp in self._selected)
             summary_lbl.configure(
                 text=f"{len(self._selected)} archivo(s) · {format_bytes(total_bytes)}"
             )
+            _render_batch(0, max(50, self._preview_limit), gen, [None])
 
         _render_list()
 
@@ -446,10 +490,14 @@ class _DownloadDestModal(BaseModal):
 
 
 class VaultTab(ctk.CTkFrame):
+    _UI_BATCH_SIZE = 50
+    _UI_AUTO_LIMIT = 200
+
     def __init__(self, master, app: "MixcoaraDesktopApp") -> None:
         super().__init__(master, fg_color=app.theme.background, corner_radius=0)
         self.app = app
         self._busy_local = False
+        self._list_render_gen: int = 0
         self._sel = ExplorerSelectionController(
             self.app.cloud_selected_ids, on_change=self._refresh_selection_bar
         )
@@ -1327,6 +1375,8 @@ class VaultTab(ctk.CTkFrame):
         holder = getattr(self, "_cloud_list_holder", None)
         if holder is None or not holder.winfo_exists():
             return
+        self._list_render_gen += 1
+        gen = self._list_render_gen
         for child in holder.winfo_children():
             child.destroy()
         theme = self.app.theme
@@ -1358,9 +1408,55 @@ class VaultTab(ctk.CTkFrame):
             ).pack(pady=(0, 22))
             return
 
-        # Lista de elementos
-        for entry in filtered:
-            self._render_entry_row(holder, entry)
+        # Lista de elementos en lotes no bloqueantes de 50
+        more_holder: List[Optional[ctk.CTkFrame]] = [None]
+
+        def _render_chunk(start_idx: int, limit_idx: int) -> None:
+            if gen != self._list_render_gen or not self.winfo_exists() or not holder.winfo_exists():
+                return
+            if more_holder[0] is not None and more_holder[0].winfo_exists():
+                more_holder[0].destroy()
+                more_holder[0] = None
+
+            end_idx = min(start_idx + self._UI_BATCH_SIZE, limit_idx, len(filtered))
+            for entry in filtered[start_idx:end_idx]:
+                self._render_entry_row(holder, entry)
+
+            if end_idx < min(limit_idx, len(filtered)):
+                self.after(8, lambda: _render_chunk(end_idx, limit_idx))
+            elif end_idx < len(filtered):
+                remaining = len(filtered) - end_idx
+                footer = make_card(holder, theme, alt=True)
+                footer.pack(fill="x", pady=(8, 6))
+                more_holder[0] = footer
+                f_row = ctk.CTkFrame(footer, fg_color="transparent")
+                f_row.pack(fill="x", padx=14, pady=10)
+                ctk.CTkLabel(
+                    f_row,
+                    text=f"Mostrando {end_idx} de {len(filtered)} elementos (en lotes de {self._UI_BATCH_SIZE})",
+                    text_color=theme.on_surface_variant,
+                    font=font_small(12),
+                    anchor="w",
+                ).pack(side="left", fill="x", expand=True)
+                if remaining > self._UI_BATCH_SIZE:
+                    make_secondary_button(
+                        f_row,
+                        theme,
+                        text=f"Mostrar {min(250, remaining)} más",
+                        height=32,
+                        width=145,
+                        command=lambda: _render_chunk(end_idx, end_idx + 250),
+                    ).pack(side="right", padx=(6, 0))
+                make_primary_button(
+                    f_row,
+                    theme,
+                    text=f"Mostrar {min(self._UI_BATCH_SIZE, remaining)} más",
+                    height=32,
+                    width=145,
+                    command=lambda: _render_chunk(end_idx, end_idx + self._UI_BATCH_SIZE),
+                ).pack(side="right")
+
+        _render_chunk(0, self._UI_AUTO_LIMIT)
 
     def _render_entry_row(self, parent: ctk.CTkFrame, entry: Dict[str, Any]) -> None:
         theme = self.app.theme
@@ -1652,43 +1748,123 @@ class VaultTab(ctk.CTkFrame):
         on_ready: Callable[[bool], None],
     ) -> None:
         sid = self.app.cloud_session_id
-        if not sid:
+        if not sid or self._busy_local or self.app.is_busy():
             return
         target_dir = self._current_dir_id()
-        self.app.set_status("Revisando elementos existentes en WebDAV…")
+        op_id = backend.new_op_id()
+        self._busy_local = True
+        self.app.set_busy(True)
+        self.app.set_status("Mapeando selección y revisando existentes en lotes de 50…")
 
-        def _worker() -> None:
+        check_state: Dict[str, Any] = {
+            "done": False,
+            "cancelled": False,
+            "modal": None,
+        }
+
+        def _cancel_check() -> None:
+            check_state["cancelled"] = True
+            threading.Thread(
+                target=lambda: backend.cancel_operation(op_id),
+                daemon=True,
+            ).start()
+
+        def _open_delayed_modal() -> None:
+            if check_state["done"] or not self.winfo_exists():
+                return
+            check_state["modal"] = ProgressModal(
+                self.app,
+                self.app.theme,
+                title="Mapeando selección…",
+                on_cancel=_cancel_check,
+                note="Analizando estructura local y WebDAV en lotes de 50 archivos.",
+            )
+
+        self.after(200, _open_delayed_modal)
+
+        def _finish_check(ok_res: bool, result_data: Optional[dict], was_cancelled: bool) -> None:
+            if check_state["done"]:
+                return
+            check_state["done"] = True
+            modal_ref: Optional[ProgressModal] = check_state.get("modal")
+            check_state["modal"] = None
+            if modal_ref is not None:
+                modal_ref.safe_close()
+            self._busy_local = False
+            self.app.set_busy(False)
+            self.app.set_status("")
+
+            if was_cancelled or check_state["cancelled"]:
+                return
+            if not ok_res or not isinstance(result_data, dict):
+                # Si falla la comprobación previa sin haberse cancelado, el motor igualmente omite existentes.
+                on_ready(False)
+                return
+            existing = list(result_data.get("existing") or [])
+            new_files = int(result_data.get("new_files") or 0)
+            if not existing:
+                on_ready(False)
+                return
+            names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
+            ExistingItemsModal(
+                self.app,
+                self.app.theme,
+                existing_names=names,
+                new_files=new_files,
+                delete_source=delete_source,
+                on_proceed=on_ready,
+            )
+
+        def _poll_check(failures: int = 0) -> None:
+            if check_state["done"]:
+                return
+
+            def _poll_worker() -> None:
+                pres = backend.poll_progress(op_id)
+
+                def _poll_ui() -> None:
+                    if check_state["done"]:
+                        return
+                    if not pres.ok or not isinstance(pres.data, dict):
+                        if failures + 1 >= 8:
+                            _finish_check(False, None, check_state["cancelled"])
+                        else:
+                            self.app.after(160, lambda: _poll_check(failures + 1))
+                        return
+                    p = pres.data
+                    modal_ref: Optional[ProgressModal] = check_state.get("modal")
+                    if modal_ref is not None:
+                        modal_ref.update_webdav(p)
+                    if p.get("terminado"):
+                        was_canc = bool(p.get("cancelado")) or check_state["cancelled"]
+                        err = p.get("error")
+                        has_err = isinstance(err, str) and bool(err.strip())
+                        _finish_check(not has_err, p.get("resultado"), was_canc)
+                    else:
+                        self.app.after(150, lambda: _poll_check(0))
+
+                self.app.run_on_ui(_poll_ui)
+
+            threading.Thread(target=_poll_worker, daemon=True).start()
+
+        def _launch_worker() -> None:
             try:
-                res = backend.check_upload_existing(sid, paths_to_check, target_dir)
+                res = backend.start_check_upload_existing(sid, paths_to_check, target_dir, op_id)
             except Exception as exc:
                 backend.log_error("webdav_check_upload_error", exc=exc)
                 res = backend.BridgeResponse(False, "check_error", str(exc), None)
 
-            def _ui() -> None:
-                self.app.set_status("")
+            def _after_start() -> None:
                 if not res.ok:
-                    # Si falla la comprobación previa, seguimos igualmente (el motor ya omite existentes)
-                    on_ready(False)
+                    _finish_check(False, None, check_state["cancelled"])
                     return
-                data = res.data or {}
-                existing = list(data.get("existing") or [])
-                new_files = int(data.get("new_files") or 0)
-                if not existing:
-                    on_ready(False)
-                    return
-                names = [str(item.get("rel_path") or item.get("name") or "") for item in existing]
-                ExistingItemsModal(
-                    self.app,
-                    self.app.theme,
-                    existing_names=names,
-                    new_files=new_files,
-                    delete_source=delete_source,
-                    on_proceed=on_ready,
-                )
+                if check_state["cancelled"]:
+                    _cancel_check()
+                _poll_check(0)
 
-            self.app.run_on_ui(_ui)
+            self.app.run_on_ui(_after_start)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_launch_worker, daemon=True).start()
 
     def _open_upload(self, is_folder: bool) -> None:
         sid = self.app.cloud_session_id

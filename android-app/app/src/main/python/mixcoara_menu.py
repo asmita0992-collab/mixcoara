@@ -182,10 +182,20 @@ def listar_carpeta(dav: ClienteWebDAV, llaves: Llaves,
             return Entrada(nombre, False, uuid_hijo, tam, uuid_dir, mtime), None
         return Entrada(nombre, True, uuid_hijo, 0, uuid_dir, dav_mtime), None
 
+    entradas = []
+    errores = []
+    lote_tam = mn.LOTE_ARCHIVOS
     with ThreadPoolExecutor(max_workers=6) as pool:
-        resultados = list(pool.map(_una, nombres))
-    entradas = [e for e, _ in resultados if e]
-    errores = [err for _, err in resultados if err]
+        for offset in range(0, len(nombres), lote_tam):
+            lote = nombres[offset : offset + lote_tam]
+            resultados = list(pool.map(_una, lote))
+            for e, err in resultados:
+                if e:
+                    entradas.append(e)
+                if err:
+                    errores.append(err)
+            if offset + lote_tam < len(nombres):
+                time.sleep(0.002)
     entradas.sort(key=lambda e: (not e.es_dir, e.nombre.lower()))
     return entradas, errores
 
@@ -211,36 +221,37 @@ def _nombres_unicos(entradas: List[Entrada]) -> List[Entrada]:
 
 def planificar_entradas(dav: ClienteWebDAV, llaves: Llaves, entradas: List[Entrada],
                         prog: Progreso):
-    prog.iniciar("Leyendo selección")
+    prog.iniciar("Mapeando selección")
     dirs: List[Path] = []
     archivos: List[Tuple[str, Path, int]] = []
     errores: List[Tuple[str, str]] = []
 
     def _actualizar():
+        mn._checar_cancelacion(prog)
         prog.archivos_hechos, prog.carpetas_hechas = len(archivos), len(dirs)
         prog.refrescar()
 
-    def _rec(carpeta: Entrada, rel: Path):
-        hijos, errs = listar_carpeta(dav, llaves, carpeta.uuid)
-        errores.extend(errs)
-        for h in hijos:
-            r = rel / mn.sanitizar_nombre_local(h.nombre)
-            if h.es_dir:
-                dirs.append(r)
-                _actualizar()
-                _rec(h, r)
-            else:
-                archivos.append((h.uuid, r, h.tamano + SOBRECARGA_GCM))
-                _actualizar()
-
-    for e in entradas:
-        rel = Path(mn.sanitizar_nombre_local(e.nombre))
-        if e.es_dir:
+    pila: List[Tuple[Entrada, Path, bool]] = [
+        (e, Path(mn.sanitizar_nombre_local(e.nombre)), True)
+        for e in reversed(entradas)
+    ]
+    vistos = 0
+    while pila:
+        mn._checar_cancelacion(prog)
+        nodo, rel, es_raiz = pila.pop()
+        if nodo.es_dir:
             dirs.append(rel)
-            _rec(e, rel)
+            _actualizar()
+            hijos, errs = listar_carpeta(dav, llaves, nodo.uuid)
+            errores.extend(errs)
+            for h in reversed(hijos):
+                pila.append((h, rel / mn.sanitizar_nombre_local(h.nombre), False))
         else:
-            archivos.append((e.uuid, rel, e.tamano + SOBRECARGA_GCM))
-        _actualizar()
+            archivos.append((nodo.uuid, rel, nodo.tamano + SOBRECARGA_GCM))
+            _actualizar()
+        vistos += 1
+        if vistos % mn.LOTE_ARCHIVOS == 0:
+            time.sleep(0.001)
     prog.refrescar(True)
     return dirs, archivos, errores
 
@@ -252,6 +263,7 @@ def _descargar_partes(dav: ClienteWebDAV, llaves: Llaves, uuid_h: str, partes: L
     try:
         with open(destino, "wb") as f_out:
             for parte in partes:
+                mn._checar_cancelacion(prog)
                 tmp_parte = tmp_dir / f"desc_{uuid_h}_{parte}"
                 try:
                     if not dav.get_a_archivo(f"d/{uuid_h}/{parte}", tmp_parte, prog):
@@ -264,8 +276,10 @@ def _descargar_partes(dav: ClienteWebDAV, llaves: Llaves, uuid_h: str, partes: L
                                                      blob[-mn.GCM_TAG_SIZE:]))
                 finally:
                     tmp_parte.unlink(missing_ok=True)
-    except Exception as ex:
+    except BaseException as ex:
         destino.unlink(missing_ok=True)
+        if mn._es_cancelacion(ex, prog):
+            raise
         return f"falló la descarga o el descifrado ({ex})"
     return None
 
@@ -291,54 +305,62 @@ def descargar_entradas(dav: ClienteWebDAV, llaves: Llaves, entradas: List[Entrad
         res["dirs"] += 1
         prog.carpeta_lista()
 
-    for uuid_h, rel, _tam in archivos:
-        prog.poner("descargando", rel.name)
-        tmp = tmp_dir / f"desc_{uuid_h}.bin"
-        try:
-            items_nodo = dav.listar_detalle(f"d/{uuid_h}")
-            es_local_integrado = any(n == "local.gcm" and not d for n, d, _t in items_nodo)
-            partes = sorted(n for n, d, _t in items_nodo if n.endswith(".part") and not d)
-            if es_local_integrado:
-                causa = mn.descifrar_local_en_nube(dav, llaves, uuid_h, destino / rel, tmp_dir, prog)
-                if causa:
-                    res["errores"].append((str(rel), causa))
+    total_lotes_desc = max(1, (len(archivos) + mn.LOTE_ARCHIVOS - 1) // mn.LOTE_ARCHIVOS) if archivos else 0
+    for off_desc in range(0, len(archivos), mn.LOTE_ARCHIVOS):
+        mn._checar_cancelacion(prog)
+        lote_desc = archivos[off_desc : off_desc + mn.LOTE_ARCHIVOS]
+        num_lote_desc = (off_desc // mn.LOTE_ARCHIVOS) + 1
+        pref_desc = f"lote {num_lote_desc}/{total_lotes_desc} · " if total_lotes_desc > 1 else ""
+        for uuid_h, rel, _tam in lote_desc:
+            mn._checar_cancelacion(prog)
+            prog.poner(f"{pref_desc}descargando", rel.name)
+            tmp = tmp_dir / f"desc_{uuid_h}.bin"
+            try:
+                items_nodo = dav.listar_detalle(f"d/{uuid_h}")
+                es_local_integrado = any(n == "local.gcm" and not d for n, d, _t in items_nodo)
+                partes = sorted(n for n, d, _t in items_nodo if n.endswith(".part") and not d)
+                if es_local_integrado:
+                    causa = mn.descifrar_local_en_nube(dav, llaves, uuid_h, destino / rel, tmp_dir, prog)
+                    if causa:
+                        res["errores"].append((str(rel), causa))
+                        reg.error("descarga_archivo_fallo", archivo=rel, id=uuid_h, causa=causa)
+                    else:
+                        mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
+                        if mtime_meta > 0:
+                            fechas.preservar_fechas(mtime_meta, destino / rel)
+                        res["archivos"] += 1
+                        reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
+                elif partes:
+                    causa = _descargar_partes(dav, llaves, uuid_h, partes, destino / rel, tmp_dir, prog)
+                    if causa:
+                        res["errores"].append((str(rel), causa))
+                        reg.error("descarga_archivo_fallo", archivo=rel, id=uuid_h, causa=causa)
+                    else:
+                        mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
+                        if mtime_meta > 0:
+                            fechas.preservar_fechas(mtime_meta, destino / rel)
+                        res["archivos"] += 1
+                        reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
+                elif not dav.get_a_archivo(f"d/{uuid_h}/{uuid_h}.bin", tmp, prog):
+                    causa = getattr(dav, "ultimo_error", "")
+                    res["errores"].append((str(rel), "no se pudo descargar" + (f" ({causa})" if causa else "")))
                     reg.error("descarga_archivo_fallo", archivo=rel, id=uuid_h, causa=causa)
                 else:
-                    mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
-                    if mtime_meta > 0:
-                        fechas.preservar_fechas(mtime_meta, destino / rel)
-                    res["archivos"] += 1
-                    reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
-            elif partes:
-                causa = _descargar_partes(dav, llaves, uuid_h, partes, destino / rel, tmp_dir, prog)
-                if causa:
-                    res["errores"].append((str(rel), causa))
-                    reg.error("descarga_archivo_fallo", archivo=rel, id=uuid_h, causa=causa)
-                else:
-                    mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
-                    if mtime_meta > 0:
-                        fechas.preservar_fechas(mtime_meta, destino / rel)
-                    res["archivos"] += 1
-                    reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
-            elif not dav.get_a_archivo(f"d/{uuid_h}/{uuid_h}.bin", tmp, prog):
-                causa = getattr(dav, "ultimo_error", "")
-                res["errores"].append((str(rel), "no se pudo descargar" + (f" ({causa})" if causa else "")))
-                reg.error("descarga_archivo_fallo", archivo=rel, id=uuid_h, causa=causa)
-            else:
-                prog.poner("descifrando", rel.name)
-                if mn.descifrar_contenido(tmp, llaves.gcm, destino / rel, uuid_h):
-                    mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
-                    if mtime_meta > 0:
-                        fechas.preservar_fechas(mtime_meta, destino / rel)
-                    res["archivos"] += 1
-                    reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
-                else:
-                    causa = mn.ULTIMO_ERROR_CRIPTO or "validación GCM"
-                    res["errores"].append((str(rel), f"falló el descifrado ({causa})"))
-                    reg.error("descarga_descifrado_fallo", archivo=rel, id=uuid_h, causa=causa)
-        finally:
-            tmp.unlink(missing_ok=True)
-            prog.archivo_listo()
+                    prog.poner(f"{pref_desc}descifrando", rel.name)
+                    if mn.descifrar_contenido(tmp, llaves.gcm, destino / rel, uuid_h):
+                        mtime_meta = mn.leer_meta_archivo(dav, llaves, uuid_h)
+                        if mtime_meta > 0:
+                            fechas.preservar_fechas(mtime_meta, destino / rel)
+                        res["archivos"] += 1
+                        reg.info("descarga_archivo_ok", archivo=rel, id=uuid_h, destino=destino / rel)
+                    else:
+                        causa = mn.ULTIMO_ERROR_CRIPTO or "validación GCM"
+                        res["errores"].append((str(rel), f"falló el descifrado ({causa})"))
+                        reg.error("descarga_descifrado_fallo", archivo=rel, id=uuid_h, causa=causa)
+            finally:
+                tmp.unlink(missing_ok=True)
+                prog.archivo_listo()
+        time.sleep(0.003)
 
     prog.poner("", "")
     prog.refrescar(True)

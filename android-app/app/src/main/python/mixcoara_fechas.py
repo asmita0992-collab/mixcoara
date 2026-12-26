@@ -38,6 +38,16 @@ _ISOBMFF_EXTS = frozenset({".mp4", ".m4v", ".mov", ".m4a", ".3gp", ".3g2"})
 # Diferencia en segundos entre época Mac/QuickTime (1904-01-01) y Unix (1970-01-01)
 _MAC_EPOCH_OFFSET = 2082844800
 _MIN_VALID_TS = 31536000.0  # > 1971-01-01
+_EXIFTOOL_CHECKED = False
+_EXIFTOOL_BIN: str | None = None
+
+
+def _obtener_exiftool() -> str | None:
+    global _EXIFTOOL_CHECKED, _EXIFTOOL_BIN
+    if not _EXIFTOOL_CHECKED:
+        _EXIFTOOL_BIN = shutil.which("exiftool")
+        _EXIFTOOL_CHECKED = True
+    return _EXIFTOOL_BIN
 
 
 def es_audio_o_video(archivo: Path) -> bool:
@@ -124,9 +134,10 @@ def obtener_fecha_mas_antigua(archivo: Path) -> float:
     if archivo.suffix.lower() in _ISOBMFF_EXTS:
         fechas_ts.extend(_fechas_isobmff_mvhd(archivo))
 
-    if shutil.which("exiftool"):
+    exiftool_bin = _obtener_exiftool()
+    if exiftool_bin:
         try:
-            cmd = ["exiftool", "-j", "-Time:All", "-fast", str(archivo)]
+            cmd = [exiftool_bin, "-j", "-Time:All", "-fast", str(archivo)]
             kwargs = {
                 "capture_output": True,
                 "text": True,

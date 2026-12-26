@@ -1,4 +1,4 @@
-# Mixcoara (v3.1.1)
+# Mixcoara (v3.2.0)
 
 Aplicación privada de bóveda cifrada personal disponible para **Android** (Jetpack Compose + Chaquopy) y **Windows** (escritorio ligero con CustomTkinter). Ambas plataformas comparten exactamente el mismo núcleo criptográfico en Python (`android-app/app/src/main/python/`), garantizando compatibilidad total entre tus bóvedas en la nube y locales.
 
@@ -79,11 +79,20 @@ python desktop-app\run.py
 ```powershell
 powershell -ExecutionPolicy Bypass -File desktop-app\build_exe.ps1
 ```
-- Instalador (requiere Inno Setup 6 / `ISCC.exe`): `desktop-app\dist\installer\Mixcoara-Setup-3.1.1.exe` (al generarse el instalador se limpian automáticamente `desktop-app\build\Mixcoara` y `desktop-app\dist\Mixcoara`; usa `-SkipInstaller` o `-KeepUnpacked` si deseas conservar el ejecutable desempaquetado, y `-CertPath` / `-CertPass` para firma opcional con `signtool`).
+- Instalador (requiere Inno Setup 6 / `ISCC.exe`): `desktop-app\dist\installer\Mixcoara-Setup-3.2.0.exe` (al generarse el instalador se limpian automáticamente `desktop-app\build\Mixcoara` y `desktop-app\dist\Mixcoara`; usa `-SkipInstaller` o `-KeepUnpacked` si deseas conservar el ejecutable desempaquetado, y `-CertPath` / `-CertPass` para firma opcional con `signtool`).
 
 ---
 
-## Cambios recientes (v3.1.1 · 24-12-2026)
+## Cambios recientes (v3.2.0 · 25-12-2026)
+
+- Mapeo ligero iterativo (`os.scandir`, sin recursión profunda) y procesamiento progresivo en **lotes de 50 archivos** al seleccionar carpetas con muchos archivos o subcarpetas (Windows y Android, bóvedas locales y WebDAV), evitando saturación de memoria o bloqueos («No responde»).
+- Bóvedas locales: lectura diferida de metadatos por lote, detección de duplicados en tiempo `O(1)` y guardado incremental atómico de `index.gcm` al completar cada lote de 50 archivos (además de exportación, borrado y traslado entre unidades por lotes).
+- WebDAV: caché `PROPFIND` por carpeta remota (evitando miles de peticiones `HEAD`), encolado acotado a lotes de 50 archivos, límite de bloques multipart simultáneos en RAM y cancelación inmediata.
+- Revisión previa asíncrona y cancelable con progreso en vivo al seleccionar carpetas grandes (Windows y Android).
+- Windows: renderizado progresivo no bloqueante en lotes de 50 elementos en los exploradores, selectores múltiples y selector de carpetas (con filtro rápido).
+- Android: acceso directo a carpetas del almacenamiento interno al subir a WebDAV sin copiarlas previamente a `.temporales`, y respaldo SAF iterativo en lotes de 50 archivos.
+
+### Cambios anteriores (v3.1.1 · 24-12-2026)
 
 - Pre-revisión y omisión de elementos ya existentes sin detener la operación en Windows y Android (bóvedas locales y WebDAV), fusionando carpetas existentes.
 - Confirmación explícita para destruir o conservar originales de los elementos omitidos cuando la opción de destruir originales está activada (con diálogo redimensionable en Windows que garantiza la visibilidad de los botones de acción y sin bloqueos de foco/modal en CustomTkinter).

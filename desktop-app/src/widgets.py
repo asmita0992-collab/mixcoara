@@ -663,7 +663,12 @@ class ProgressModal(BaseModal):
                 self.bar.configure(mode="indeterminate")
                 self.bar.start()
                 self._indeterminate = True
-            self.pct_lbl.configure(text="Etapa sin total medible por ahora.")
+            if f_done > 0 or d_done > 0:
+                self.pct_lbl.configure(
+                    text=f"Mapeados: {f_done} archivo(s) · {d_done} carpeta(s)"
+                )
+            else:
+                self.pct_lbl.configure(text="Mapeando estructura por lotes…")
 
         parts: List[str] = []
         if speed > 0:
@@ -675,6 +680,8 @@ class ProgressModal(BaseModal):
             if d_tot > 0:
                 sub += f" · Carpetas: {d_done}/{d_tot}"
             parts.append(sub)
+        elif f_done > 0 or d_done > 0:
+            parts.append(f"Archivos: {f_done} · Carpetas: {d_done}")
         parts.append(f"Tiempo: {format_seconds(elapsed)}")
         self.stats_lbl.configure(text="  |  ".join(parts))
 
@@ -709,7 +716,10 @@ class ProgressModal(BaseModal):
                 self.bar.configure(mode="indeterminate")
                 self.bar.start()
                 self._indeterminate = True
-            self.pct_lbl.configure(text="Calculando…")
+            if files_total > 0 and files == 0:
+                self.pct_lbl.configure(text=f"Mapeados: {files_total} archivo(s) nuevos")
+            else:
+                self.pct_lbl.configure(text="Mapeando estructura por lotes…")
 
         parts: List[str] = []
         if speed > 0:
@@ -1000,7 +1010,10 @@ class TextPromptModal(BaseModal):
 
 
 class FolderPickerModal(BaseModal):
-    """Selector de carpeta destino dentro de una bóveda (para Mover elementos)."""
+    """Selector de carpeta destino dentro de una bóveda (renderizado en lotes de 50)."""
+
+    _BATCH_SIZE = 50
+    _AUTO_LIMIT = 200
 
     def __init__(
         self,
@@ -1012,8 +1025,11 @@ class FolderPickerModal(BaseModal):
         exclude_ids: Optional[set] = None,
         on_select: Optional[Callable[[str], None]] = None,
     ) -> None:
-        super().__init__(master, theme, title, width=500, height=420)
+        super().__init__(master, theme, title, width=520, height=460)
         excl = exclude_ids or set()
+        self._valid_dirs = [d for d in dirs if str(d.get("id") or "") not in excl]
+        self._render_gen = 0
+
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=22, pady=18)
 
@@ -1026,12 +1042,28 @@ class FolderPickerModal(BaseModal):
             text_color=theme.on_surface_variant,
             font=font_small(12),
             anchor="w",
-            wraplength=450,
+            wraplength=470,
             justify="left",
         ).pack(fill="x", pady=(4, 10))
 
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(side="bottom", fill="x", pady=(10, 0))
+        make_secondary_button(row, theme, text="Cancelar", width=110, command=self.destroy).pack(side="right")
+
+        filter_var = ctk.StringVar(value="")
+        if len(self._valid_dirs) > 15:
+            f_entry = make_entry(
+                box,
+                theme,
+                placeholder="Filtrar carpetas…",
+                textvariable=filter_var,
+                height=34,
+            )
+            f_entry.pack(fill="x", pady=(0, 8))
+            f_entry.bind("<KeyRelease>", lambda _e: _restart_render())
+
         card = make_card(box, theme, alt=True)
-        card.pack(fill="both", expand=True, pady=(0, 12))
+        card.pack(fill="both", expand=True)
         scroll = make_scrollable(card, theme)
         scroll.pack(fill="both", expand=True, padx=6, pady=6)
 
@@ -1040,29 +1072,59 @@ class FolderPickerModal(BaseModal):
             if on_select is not None:
                 on_select(dir_id)
 
-        shown = 0
-        for d in dirs:
-            did = str(d.get("id") or "")
-            if did in excl:
-                continue
-            shown += 1
-            make_secondary_button(
-                scroll,
-                theme,
-                text="📁  " + str(d.get("path") or "Raíz"),
-                anchor="w",
-                height=36,
-                command=lambda target_id=did: _pick(target_id),
-            ).pack(fill="x", pady=3, padx=2)
+        def _render_chunk(items: List[dict], start_idx: int, max_idx: int, gen: int, more_holder: List[Optional[ctk.CTkFrame]]) -> None:
+            if gen != self._render_gen or not self.winfo_exists() or not scroll.winfo_exists():
+                return
+            if more_holder[0] is not None and more_holder[0].winfo_exists():
+                more_holder[0].destroy()
+                more_holder[0] = None
 
-        if shown == 0:
-            ctk.CTkLabel(
-                scroll,
-                text="No hay otras carpetas disponibles.",
-                text_color=theme.on_surface_variant,
-                font=font_small(12),
-            ).pack(pady=36)
+            end_idx = min(start_idx + self._BATCH_SIZE, max_idx, len(items))
+            for d in items[start_idx:end_idx]:
+                did = str(d.get("id") or "")
+                make_secondary_button(
+                    scroll,
+                    theme,
+                    text="📁  " + str(d.get("path") or "Raíz"),
+                    anchor="w",
+                    height=36,
+                    command=lambda target_id=did: _pick(target_id),
+                ).pack(fill="x", pady=3, padx=2)
 
-        row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(side="bottom", fill="x")
-        make_secondary_button(row, theme, text="Cancelar", width=110, command=self.destroy).pack(side="right")
+            if end_idx < min(max_idx, len(items)):
+                self.after(8, lambda: _render_chunk(items, end_idx, max_idx, gen, more_holder))
+            elif end_idx < len(items):
+                rem = len(items) - end_idx
+                mf = ctk.CTkFrame(scroll, fg_color="transparent")
+                mf.pack(fill="x", pady=(8, 4), padx=2)
+                more_holder[0] = mf
+                make_secondary_button(
+                    mf,
+                    theme,
+                    text=f"Mostrar siguientes {min(self._BATCH_SIZE, rem)} carpetas (faltan {rem})…",
+                    height=34,
+                    command=lambda: _render_chunk(items, end_idx, end_idx + self._AUTO_LIMIT, gen, more_holder),
+                ).pack(fill="x")
+
+        def _restart_render() -> None:
+            self._render_gen += 1
+            gen = self._render_gen
+            for ch in scroll.winfo_children():
+                ch.destroy()
+            q = filter_var.get().strip().casefold()
+            filtered = (
+                [d for d in self._valid_dirs if q in str(d.get("path") or "").casefold()]
+                if q
+                else self._valid_dirs
+            )
+            if not filtered:
+                ctk.CTkLabel(
+                    scroll,
+                    text="No hay carpetas coincidentes." if q else "No hay otras carpetas disponibles.",
+                    text_color=theme.on_surface_variant,
+                    font=font_small(12),
+                ).pack(pady=36)
+                return
+            _render_chunk(filtered, 0, self._AUTO_LIMIT, gen, [None])
+
+        _restart_render()

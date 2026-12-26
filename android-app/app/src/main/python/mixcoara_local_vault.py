@@ -72,6 +72,7 @@ HEADER = "metadata.enc"
 META_MAGIC = b"MIXCOARA-META-2\x00"
 INDEX = "index.gcm"
 CHUNK = 256 * 1024
+BATCH_SIZE = 50
 _sessions = {}
 _ops = {}
 _guard = threading.RLock()
@@ -483,22 +484,29 @@ def delete_entry(sid, entry="", entries=None):
     if not roots:
         raise VaultError("Elemento no encontrado.")
     to_remove = set()
-    def _collect(nid):
+    children_by_parent = {}
+    for n in nodes:
+        children_by_parent.setdefault(n["parent"], []).append(n["id"])
+    stack = [r["id"] for r in roots]
+    while stack:
+        nid = stack.pop()
+        if nid in to_remove:
+            continue
         to_remove.add(nid)
-        for n in nodes:
-            if n["parent"] == nid and n["id"] not in to_remove:
-                _collect(n["id"])
-    for r in roots:
-        _collect(r["id"])
+        for cid in children_by_parent.get(nid, ()):
+            if cid not in to_remove:
+                stack.append(cid)
     remaining = [n for n in nodes if n["id"] not in to_remove]
     removed_files = [n["id"] for n in nodes if n["id"] in to_remove and not n["dir"]]
     _save(s, remaining)
     s["nodes"] = remaining
-    for fid in removed_files:
+    for idx_rm, fid in enumerate(removed_files, 1):
         try:
             (s["path"] / "d" / (fid + ".gcm")).unlink(missing_ok=True)
         except OSError:
             pass
+        if idx_rm % BATCH_SIZE == 0:
+            time.sleep(0.001)
     if _reg is not None:
         label = roots[0]["name"] if len(roots) == 1 else f"{len(roots)} elementos"
         _reg.info("local_delete_ok", nombre=label, eliminados=len(to_remove))
@@ -604,28 +612,36 @@ def _relocate(s, new_parent="", new_name="", new_path="", op=None):
                 op["files_total"] = len(file_items)
 
             copy_chunk = 1024 * 1024
-            for src_file, rel_path, _fsize in file_items:
+            total_move_batches = max(1, (len(file_items) + BATCH_SIZE - 1) // BATCH_SIZE)
+            for offset_mv in range(0, len(file_items), BATCH_SIZE):
+                batch_mv = file_items[offset_mv : offset_mv + BATCH_SIZE]
+                batch_mv_num = (offset_mv // BATCH_SIZE) + 1
                 if op is not None:
                     _check(op)
-                    op["current"] = str(rel_path)
-                dst_file = work / rel_path
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                with open(src_file, "rb") as fi, open(dst_file, "wb") as fo:
-                    while True:
-                        if op is not None:
-                            _check(op)
-                        buf = fi.read(copy_chunk)
-                        if not buf:
-                            break
-                        fo.write(buf)
-                        if op is not None:
-                            op["done"] += len(buf)
-                try:
-                    shutil.copystat(src_file, dst_file)
-                except OSError:
-                    pass
-                if op is not None:
-                    op["files"] += 1
+                    op["stage"] = f"Copiando lote {batch_mv_num}/{total_move_batches} ({len(batch_mv)} archivos)…"
+                for src_file, rel_path, _fsize in batch_mv:
+                    if op is not None:
+                        _check(op)
+                        op["current"] = str(rel_path)
+                    dst_file = work / rel_path
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    with open(src_file, "rb") as fi, open(dst_file, "wb") as fo:
+                        while True:
+                            if op is not None:
+                                _check(op)
+                            buf = fi.read(copy_chunk)
+                            if not buf:
+                                break
+                            fo.write(buf)
+                            if op is not None:
+                                op["done"] += len(buf)
+                    try:
+                        shutil.copystat(src_file, dst_file)
+                    except OSError:
+                        pass
+                    if op is not None:
+                        op["files"] += 1
+                time.sleep(0.002)
 
             # Verificar encabezado, índice y existencia/tamaño de cada archivo cifrado .gcm
             if op is not None:
@@ -764,13 +780,10 @@ def get_session_info(sid):
         return s["path"], bytes(s["key"]), s["vid"], copy.deepcopy(s["nodes"])
 
 
-def check_import(sid, source="", parent="", sources=None):
-    """Pre-escanea qué elementos ya existen en la bóveda antes de importar."""
-    s = _session(sid)
+def _resolve_import_sources(vault: Path, source="", sources=None):
     raw_sources = list(sources) if sources else ([source] if source else [])
     if not raw_sources:
         raise VaultError("Selecciona al menos un archivo o carpeta para importar.")
-    vault = s["path"]
     resolved_sources = []
     for raw in raw_sources:
         p = Path(raw)
@@ -780,251 +793,388 @@ def check_import(sid, source="", parent="", sources=None):
         if resolved == vault or resolved in vault.parents or vault in resolved.parents:
             raise VaultError("El origen no puede contener la bóveda ni estar dentro de ella.")
         resolved_sources.append(resolved)
-    nodes = copy.deepcopy(s["nodes"])
-    if parent and not any(n["id"] == parent and n["dir"] for n in nodes):
+    return resolved_sources
+
+
+def _map_sources_lightweight(resolved_sources, parent: str, base_nodes: list, op=None):
+    """Mapea carpetas y archivos de forma iterativa (os.scandir) sin abrir los archivos.
+
+    Evita recursión profunda, búsquedas O(N^2) y lecturas pesadas de metadatos antes de
+    procesar en lotes de BATCH_SIZE (50) archivos.
+    """
+    if parent and not any(n["id"] == parent and n["dir"] for n in base_nodes):
         raise VaultError("Carpeta de destino no válida.")
 
-    existing = []
-    new_files = 0
-    new_bytes = 0
+    by_parent_name = {(n["parent"], n["name"]): n for n in base_nodes}
+    new_dir_nodes = []
+    planned_files = []
+    skipped = []
+    mapped_entries = 0
+    mapped_dirs = 0
 
-    def scan(path, parent_id, rel_prefix=""):
-        nonlocal new_files, new_bytes
-        if path.is_symlink():
+    def _pulse(rel_label: str):
+        nonlocal mapped_entries
+        mapped_entries += 1
+        if op is not None:
+            _check(op)
+            if mapped_entries == 1 or mapped_entries % BATCH_SIZE == 0:
+                lote_map = ((mapped_entries - 1) // BATCH_SIZE) + 1
+                op["files_total"] = len(planned_files)
+                op["stage"] = (
+                    f"Mapeando lote {lote_map} · {len(planned_files)} archivo(s), "
+                    f"{mapped_dirs} carpeta(s)"
+                )
+                op["current"] = rel_label
+        if mapped_entries % BATCH_SIZE == 0:
+            time.sleep(0.001)
+
+    # Pila iterativa en preorden: ("item", Path, DirEntry|None, parent_id, rel_prefix)
+    # o ("expand_dir", Path, dir_id, rel_path)
+    stack = []
+    for src_item in reversed(resolved_sources):
+        stack.append(("item", src_item, None, parent, ""))
+
+    while stack:
+        if op is not None:
+            _check(op)
+        kind_step = stack.pop()
+        step_type = kind_step[0]
+
+        if step_type == "expand_dir":
+            _, dir_path, dir_id, rel_prefix = kind_step
+            with os.scandir(dir_path) as it:
+                entries = sorted(list(it), key=lambda e: e.name.casefold())
+            for entry in reversed(entries):
+                stack.append(("item", Path(entry.path), entry, dir_id, rel_prefix))
+            continue
+
+        _, path_obj, dir_entry, parent_id, rel_prefix = kind_step
+        is_link = dir_entry.is_symlink() if dir_entry is not None else path_obj.is_symlink()
+        if is_link:
             raise VaultError("Se detectó un enlace; no se importó la selección.")
-        name = _safe(path.name)
+
+        raw_name = dir_entry.name if dir_entry is not None else path_obj.name
+        name = _safe(raw_name)
         rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
-        if not path.is_dir() and not path.is_file():
+
+        if dir_entry is not None:
+            is_dir = dir_entry.is_dir(follow_symlinks=False)
+            is_file = dir_entry.is_file(follow_symlinks=False)
+            st = dir_entry.stat(follow_symlinks=False) if (is_dir or is_file) else None
+        else:
+            is_dir = path_obj.is_dir()
+            is_file = path_obj.is_file()
+            st = path_obj.stat() if (is_dir or is_file) else None
+
+        if not is_dir and not is_file:
             raise VaultError("Tipo de archivo no admitido.")
-        is_dir = path.is_dir()
-        match = next((n for n in nodes if n["parent"] == parent_id and n["name"] == name), None)
+
+        if is_dir:
+            mapped_dirs += 1
+        _pulse(rel_path)
+
+        match = by_parent_name.get((parent_id, name))
         if match is not None:
             if is_dir and match["dir"]:
-                for child in sorted(path.iterdir()):
-                    scan(child, match["id"], rel_path)
-            else:
-                existing.append({
-                    "name": name,
-                    "rel_path": rel_path,
-                    "source": str(path),
-                    "is_dir": is_dir,
-                })
-            return
-        ident = _id()
-        nodes.append({"id": ident, "parent": parent_id, "name": name, "dir": is_dir, "size": 0, "mtime": 0.0})
-        if is_dir:
-            for child in sorted(path.iterdir()):
-                scan(child, ident, rel_path)
-        else:
-            new_files += 1
-            try:
-                new_bytes += path.stat().st_size
-            except OSError:
-                pass
-
-    for src_item in resolved_sources:
-        scan(src_item, parent)
-    return {"existing": existing, "new_files": new_files, "new_bytes": new_bytes}
-
-
-def _import(s, source, parent, op, sources=None, delete_source=False, delete_skipped=False):
-    raw_sources = list(sources) if sources else ([source] if source else [])
-    if not raw_sources:
-        raise VaultError("Selecciona al menos un archivo o carpeta para importar.")
-    vault = s["path"]
-    resolved_sources = []
-    for raw in raw_sources:
-        p = Path(raw)
-        if p.is_symlink(): raise VaultError("No se importan enlaces simbólicos.")
-        resolved = p.resolve(strict=True)
-        if resolved == vault or resolved in vault.parents or vault in resolved.parents:
-            raise VaultError("El origen no puede contener la bóveda ni estar dentro de ella.")
-        resolved_sources.append(resolved)
-    nodes = copy.deepcopy(s["nodes"])
-    if parent and not any(n["id"] == parent and n["dir"] for n in nodes):
-        raise VaultError("Carpeta de destino no válida.")
-    _phase(op, "Escaneando elementos" if len(resolved_sources) > 1 else "Escaneando carpeta")
-    planned = []
-    skipped = []
-
-    def scan(path, parent_id, rel_prefix=""):
-        _check(op)
-        if path.is_symlink(): raise VaultError("Se detectó un enlace; no se importó la selección.")
-        name = _safe(path.name)
-        rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
-        if not path.is_dir() and not path.is_file(): raise VaultError("Tipo de archivo no admitido.")
-        is_dir = path.is_dir()
-        existing = next((n for n in nodes if n["parent"] == parent_id and n["name"] == name), None)
-        if existing is not None:
-            if is_dir and existing["dir"]:
-                for child in sorted(path.iterdir()):
-                    scan(child, existing["id"], rel_path)
+                stack.append(("expand_dir", path_obj, match["id"], rel_path))
             else:
                 skipped.append({
                     "name": name,
                     "rel_path": rel_path,
-                    "source": path,
+                    "source": path_obj,
                     "is_dir": is_dir,
+                    "existing_id": match["id"],
                 })
-                _rep_item(op, "OMITIDO", str(path), rel_path, existing["id"], 0, "Ya existe en la bóveda")
-                if _reg is not None:
-                    _reg.info("local_import_omitido", boveda=str(vault), elemento=rel_path)
-            return
+            continue
+
         ident = _id()
-        mtime = 0.0
-        if not is_dir:
-            if _fechas is not None:
-                mtime = _fechas.obtener_fecha_archivo(path)
-            else:
-                try:
-                    mtime = float(path.stat().st_mtime)
-                except OSError:
-                    mtime = 0.0
+        fast_mtime = float(st.st_mtime) if (st is not None and st.st_mtime and st.st_mtime > 0) else 0.0
+        if is_dir:
+            dir_node = {
+                "id": ident,
+                "parent": parent_id,
+                "name": name,
+                "dir": True,
+                "size": 0,
+                "mtime": fast_mtime,
+            }
+            by_parent_name[(parent_id, name)] = dir_node
+            new_dir_nodes.append(dir_node)
+            stack.append(("expand_dir", path_obj, ident, rel_path))
         else:
-            try:
-                mtime = float(path.stat().st_mtime)
-            except OSError:
-                mtime = 0.0
-        n = {"id": ident, "parent": parent_id, "name": name, "dir": is_dir, "size": 0 if is_dir else path.stat().st_size, "mtime": mtime}
-        nodes.append(n)
-        if n["dir"]:
-            for child in sorted(path.iterdir()):
-                scan(child, ident, rel_path)
-        else:
-            planned.append((path, n))
+            fsize = int(st.st_size) if st is not None else 0
+            placeholder = {
+                "id": ident,
+                "parent": parent_id,
+                "name": name,
+                "dir": False,
+                "size": fsize,
+                "mtime": fast_mtime,
+            }
+            by_parent_name[(parent_id, name)] = placeholder
+            planned_files.append((path_obj, ident, parent_id, name, rel_path, fsize, fast_mtime))
 
-    for src_item in resolved_sources:
-        scan(src_item, parent)
-    total = sum(n["size"] for _, n in planned)
-    if planned and shutil.disk_usage(vault).free < total + len(planned) * 28 + 2 * 1024 * 1024:
+    if op is not None:
+        op["files_total"] = len(planned_files)
+    return new_dir_nodes, planned_files, skipped
+
+
+def _run_check_import(vault_path: Path, base_nodes: list, source="", parent="", sources=None, op=None):
+    if op is not None:
+        _phase(op, "Mapeando selección", 0)
+        op["stage"] = f"Analizando estructura en lotes de {BATCH_SIZE}…"
+    resolved_sources = _resolve_import_sources(vault_path, source=source, sources=sources)
+    _new_dirs, planned_files, skipped = _map_sources_lightweight(
+        resolved_sources, parent, base_nodes, op=op
+    )
+    existing = [
+        {
+            "name": item["name"],
+            "rel_path": item["rel_path"],
+            "source": str(item["source"]),
+            "is_dir": item["is_dir"],
+        }
+        for item in skipped
+    ]
+    new_bytes = sum(item[5] for item in planned_files)
+    return {
+        "existing": existing,
+        "existing_count": len(existing),
+        "new_files": len(planned_files),
+        "new_bytes": new_bytes,
+    }
+
+
+def check_import(sid, source="", parent="", sources=None):
+    """Pre-escanea qué elementos ya existen en la bóveda antes de importar (sin bloquear el candado global)."""
+    with _guard:
+        s = _session(sid)
+        vault_path = s["path"]
+        base_nodes = copy.deepcopy(s["nodes"])
+    return _run_check_import(vault_path, base_nodes, source=source, parent=parent, sources=sources, op=None)
+
+
+def _import(s, source, parent, op, sources=None, delete_source=False, delete_skipped=False):
+    vault = s["path"]
+    resolved_sources = _resolve_import_sources(vault, source=source, sources=sources)
+    with _guard:
+        working_nodes = copy.deepcopy(s["nodes"])
+
+    _phase(op, "Mapeando elementos" if len(resolved_sources) > 1 else "Mapeando carpeta")
+    op["stage"] = f"Mapeando estructura sin cargar todo en memoria (lotes de {BATCH_SIZE})…"
+    new_dir_nodes, planned_files, skipped = _map_sources_lightweight(
+        resolved_sources, parent, working_nodes, op=op
+    )
+
+    for sk in skipped:
+        _rep_item(op, "OMITIDO", str(sk["source"]), sk["rel_path"], sk["existing_id"], 0, "Ya existe en la bóveda")
+        if _reg is not None:
+            _reg.info("local_import_omitido", boveda=str(vault), elemento=sk["rel_path"])
+
+    total = sum(item[5] for item in planned_files)
+    if planned_files and shutil.disk_usage(vault).free < total + len(planned_files) * 28 + 2 * 1024 * 1024:
         raise VaultError("Espacio insuficiente para importar la selección.")
+
     _phase(op, "Cifrando e importando", total)
-    created = []
-    try:
-        for path, n in planned:
-            _check(op); op["current"] = n["name"]
-            blob = vault / "d" / (n["id"] + ".gcm")
-            _crypt_file(s, path, blob, n["id"], op)
-            if _fechas is not None and n.get("mtime"):
-                _fechas.preservar_fechas(n["mtime"], blob)
-            created.append(blob)
-            if path.stat().st_size != n["size"]: raise VaultError("El origen cambió durante la importación.")
-            op["files"] += 1
-            _rep_item(op, "OK", str(path), n["name"], n["id"], n["size"])
-        if len(nodes) != len(s["nodes"]):
-            _check(op); op["phase"] = "Guardando índice cifrado"
-            _save(s, nodes); s["nodes"] = nodes
+    op["files"] = 0
+    op["files_total"] = len(planned_files)
 
-        deleted_errors = []
-        if delete_source:
-            op["phase"] = "Eliminando originales"
-            has_unremoved_skipped = bool(skipped) and not bool(delete_skipped)
-            if not has_unremoved_skipped:
-                for src_item in resolved_sources:
-                    try:
-                        _eliminar_origen_seguro(src_item)
-                        if _reg is not None:
-                            _reg.info("local_origen_eliminado", origen=str(src_item))
-                    except Exception as exc:
-                        deleted_errors.append(f"{src_item.name}: {exc}")
-                        if _reg is not None:
-                            _reg.aviso("local_origen_no_eliminado", origen=str(src_item), causa=str(exc))
-            else:
-                # Eliminar solo los archivos recién importados y limpiar carpetas que queden vacías.
-                for path, _n in planned:
-                    try:
-                        _eliminar_origen_seguro(path)
-                        if _reg is not None:
-                            _reg.info("local_origen_eliminado", origen=str(path))
-                    except Exception as exc:
-                        deleted_errors.append(f"{path.name}: {exc}")
-                        if _reg is not None:
-                            _reg.aviso("local_origen_no_eliminado", origen=str(path), causa=str(exc))
-                for src_item in resolved_sources:
-                    if src_item.is_dir():
-                        _prune_empty_dirs(src_item)
+    added_node_ids = {n["id"] for n in working_nodes}
+    new_dir_by_id = {d["id"]: d for d in new_dir_nodes}
 
-        skipped_names = [x["rel_path"] for x in skipped]
-        skipped_note = ""
-        if skipped_names:
-            preview = ", ".join(skipped_names[:5])
-            if len(skipped_names) > 5:
-                preview += f" y {len(skipped_names) - 5} más"
-            skipped_note = f"\nOmitidos por ya existir ({len(skipped_names)}): {preview}."
+    def _ensure_dir_ancestors(dir_id: str) -> bool:
+        chain = []
+        cur = dir_id
+        while cur and cur not in added_node_ids and cur in new_dir_by_id:
+            chain.append(new_dir_by_id[cur])
+            cur = new_dir_by_id[cur]["parent"]
+        if not chain:
+            return False
+        for dnode in reversed(chain):
+            working_nodes.append(dnode)
+            added_node_ids.add(dnode["id"])
+        return True
 
-        if not planned and skipped_names:
-            if delete_source and delete_skipped:
-                if deleted_errors:
-                    msg = (
-                        f"Todos los elementos ya existían y fueron omitidos ({len(skipped_names)}), "
-                        f"pero no se pudieron eliminar algunos originales: {'; '.join(deleted_errors[:3])}"
-                        + skipped_note
-                    )
+    total_batches = max(1, (len(planned_files) + BATCH_SIZE - 1) // BATCH_SIZE) if planned_files else 0
+    for offset in range(0, len(planned_files), BATCH_SIZE):
+        batch = planned_files[offset : offset + BATCH_SIZE]
+        batch_num = (offset // BATCH_SIZE) + 1
+        batch_created = []
+        batch_nodes = []
+        try:
+            op["stage"] = f"Lote {batch_num}/{total_batches} ({len(batch)} archivos)"
+            for path_obj, ident, parent_id, name, rel_path, est_size, fast_mtime in batch:
+                _check(op)
+                op["current"] = rel_path
+                if _fechas is not None:
+                    mtime = _fechas.obtener_fecha_archivo(path_obj)
                 else:
-                    msg = (
-                        f"Todos los elementos ya existían y fueron omitidos ({len(skipped_names)}). "
-                        f"Los originales omitidos fueron eliminados tras tu confirmación."
-                        + skipped_note
-                    )
-            else:
-                msg = (
-                    f"Todos los elementos ya existían en la bóveda y fueron omitidos ({len(skipped_names)}). "
-                    f"Los originales se conservaron."
-                    + skipped_note
-                )
-        elif delete_source:
+                    mtime = fast_mtime
+                actual_size = path_obj.stat().st_size
+                if actual_size != est_size:
+                    op["total"] = max(0, int(op["total"]) + (actual_size - est_size))
+                blob = vault / "d" / (ident + ".gcm")
+                _crypt_file(s, path_obj, blob, ident, op)
+                if _fechas is not None and mtime:
+                    _fechas.preservar_fechas(mtime, blob)
+                batch_created.append(blob)
+                if path_obj.stat().st_size != actual_size:
+                    raise VaultError("El origen cambió durante la importación.")
+                batch_nodes.append({
+                    "id": ident,
+                    "parent": parent_id,
+                    "name": name,
+                    "dir": False,
+                    "size": actual_size,
+                    "mtime": mtime,
+                })
+                op["files"] += 1
+                _rep_item(op, "OK", str(path_obj), rel_path, ident, actual_size)
+
+            _check(op)
+            if batch_nodes:
+                for fnode in batch_nodes:
+                    _ensure_dir_ancestors(fnode["parent"])
+                    working_nodes.append(fnode)
+                    added_node_ids.add(fnode["id"])
+                op["stage"] = f"Guardando índice del lote {batch_num}/{total_batches}…"
+                _save(s, working_nodes)
+                with _guard:
+                    s["nodes"] = copy.deepcopy(working_nodes)
+                batch_created.clear()
+            time.sleep(0.002)
+        except BaseException:
+            for blob in batch_created:
+                blob.unlink(missing_ok=True)
+            raise
+
+    # Registrar también subcarpetas vacías (que no contenían archivos)
+    empty_dirs_added = False
+    for dnode in new_dir_nodes:
+        if _ensure_dir_ancestors(dnode["id"]):
+            empty_dirs_added = True
+    if empty_dirs_added:
+        _check(op)
+        op["phase"] = "Guardando índice cifrado"
+        _save(s, working_nodes)
+        with _guard:
+            s["nodes"] = copy.deepcopy(working_nodes)
+
+    deleted_errors = []
+    if delete_source:
+        op["phase"] = "Eliminando originales"
+        has_unremoved_skipped = bool(skipped) and not bool(delete_skipped)
+        if not has_unremoved_skipped:
+            for src_item in resolved_sources:
+                try:
+                    _eliminar_origen_seguro(src_item)
+                    if _reg is not None:
+                        _reg.info("local_origen_eliminado", origen=str(src_item))
+                except Exception as exc:
+                    deleted_errors.append(f"{src_item.name}: {exc}")
+                    if _reg is not None:
+                        _reg.aviso("local_origen_no_eliminado", origen=str(src_item), causa=str(exc))
+        else:
+            # Eliminar en lotes de 50 solo los archivos recién importados y limpiar carpetas vacías.
+            del_batches = max(1, (len(planned_files) + BATCH_SIZE - 1) // BATCH_SIZE)
+            for off_del in range(0, len(planned_files), BATCH_SIZE):
+                b_del = planned_files[off_del : off_del + BATCH_SIZE]
+                op["stage"] = f"Eliminando originales · lote {(off_del // BATCH_SIZE) + 1}/{del_batches}"
+                for item_del in b_del:
+                    path_del = item_del[0]
+                    try:
+                        _eliminar_origen_seguro(path_del)
+                        if _reg is not None:
+                            _reg.info("local_origen_eliminado", origen=str(path_del))
+                    except Exception as exc:
+                        deleted_errors.append(f"{path_del.name}: {exc}")
+                        if _reg is not None:
+                            _reg.aviso("local_origen_no_eliminado", origen=str(path_del), causa=str(exc))
+                time.sleep(0.001)
+            for src_item in resolved_sources:
+                if src_item.is_dir():
+                    _prune_empty_dirs(src_item)
+
+    skipped_names = [x["rel_path"] for x in skipped]
+    skipped_note = ""
+    if skipped_names:
+        preview = ", ".join(skipped_names[:5])
+        if len(skipped_names) > 5:
+            preview += f" y {len(skipped_names) - 5} más"
+        skipped_note = f"\nOmitidos por ya existir ({len(skipped_names)}): {preview}."
+
+    imported_count = len(planned_files)
+    if not imported_count and skipped_names:
+        if delete_source and delete_skipped:
             if deleted_errors:
                 msg = (
-                    f"Importación terminada ({len(planned)} archivos), pero no se pudieron eliminar "
-                    f"algunos originales: {'; '.join(deleted_errors[:3])}"
-                    + skipped_note
-                )
-            elif skipped_names and not delete_skipped:
-                msg = (
-                    f"Importación terminada ({len(planned)} archivos nuevos). "
-                    f"Los originales nuevos fueron eliminados; los {len(skipped_names)} omitidos se conservaron."
-                    + skipped_note
-                )
-            elif skipped_names and delete_skipped:
-                msg = (
-                    f"Importación terminada ({len(planned)} archivos nuevos, {len(skipped_names)} omitidos). "
-                    f"Todos los originales fueron eliminados."
+                    f"Todos los elementos ya existían y fueron omitidos ({len(skipped_names)}), "
+                    f"pero no se pudieron eliminar algunos originales: {'; '.join(deleted_errors[:3])}"
                     + skipped_note
                 )
             else:
                 msg = (
-                    f"Importación terminada ({len(planned)} archivos). Los originales fueron eliminados."
-                    if len(planned) != 1
-                    else "Importación terminada. El original fue eliminado."
+                    f"Todos los elementos ya existían y fueron omitidos ({len(skipped_names)}). "
+                    f"Los originales omitidos fueron eliminados tras tu confirmación."
+                    + skipped_note
                 )
         else:
             msg = (
-                f"Importación terminada ({len(planned)} archivos). Los originales se conservaron."
-                if len(planned) != 1
-                else "Importación terminada. Los originales se conservaron."
-            ) + skipped_note
-
-        if _reg is not None:
-            _reg.info(
-                "local_import_ok",
-                boveda=str(vault),
-                archivos=len(planned),
-                omitidos=len(skipped_names),
-                bytes=total,
-                eliminar_origen=bool(delete_source),
-                eliminar_omitidos=bool(delete_skipped),
+                f"Todos los elementos ya existían en la bóveda y fueron omitidos ({len(skipped_names)}). "
+                f"Los originales se conservaron."
+                + skipped_note
             )
-        return {
-            "message": msg,
-            "files": len(planned),
-            "skipped": skipped_names,
-            "skipped_count": len(skipped_names),
-            "deleted": bool(delete_source and not deleted_errors),
-            "deleted_skipped": bool(delete_source and delete_skipped and not deleted_errors),
-        }
-    except BaseException:
-        for blob in created: blob.unlink(missing_ok=True)
-        raise
+    elif delete_source:
+        if deleted_errors:
+            msg = (
+                f"Importación terminada ({imported_count} archivos), pero no se pudieron eliminar "
+                f"algunos originales: {'; '.join(deleted_errors[:3])}"
+                + skipped_note
+            )
+        elif skipped_names and not delete_skipped:
+            msg = (
+                f"Importación terminada ({imported_count} archivos nuevos). "
+                f"Los originales nuevos fueron eliminados; los {len(skipped_names)} omitidos se conservaron."
+                + skipped_note
+            )
+        elif skipped_names and delete_skipped:
+            msg = (
+                f"Importación terminada ({imported_count} archivos nuevos, {len(skipped_names)} omitidos). "
+                f"Todos los originales fueron eliminados."
+                + skipped_note
+            )
+        else:
+            msg = (
+                f"Importación terminada ({imported_count} archivos). Los originales fueron eliminados."
+                if imported_count != 1
+                else "Importación terminada. El original fue eliminado."
+            )
+    else:
+        msg = (
+            f"Importación terminada ({imported_count} archivos). Los originales se conservaron."
+            if imported_count != 1
+            else "Importación terminada. Los originales se conservaron."
+        ) + skipped_note
+
+    if _reg is not None:
+        _reg.info(
+            "local_import_ok",
+            boveda=str(vault),
+            archivos=imported_count,
+            omitidos=len(skipped_names),
+            bytes=int(op.get("done") or total),
+            lotes=total_batches,
+            eliminar_origen=bool(delete_source),
+            eliminar_omitidos=bool(delete_skipped),
+        )
+    return {
+        "message": msg,
+        "files": imported_count,
+        "skipped": skipped_names,
+        "skipped_count": len(skipped_names),
+        "deleted": bool(delete_source and not deleted_errors),
+        "deleted_skipped": bool(delete_source and delete_skipped and not deleted_errors),
+    }
 
 _WIN_BAD = set('<>:"|?*')
 _WIN_RESERVED = {
@@ -1073,25 +1223,49 @@ def _export(s, ident, output, op, entries=None):
         if target.exists():
             raise VaultError(f"El destino «{rname}» ya existe. Elige otra carpeta; no se sobrescribe.")
         root_names.append((root, rname, target))
-    chosen=[]
-    def collect(n, rel):
+    chosen_dirs=[]
+    chosen_files=[]
+    children_by_parent={}
+    for node_item in s["nodes"]:
+        children_by_parent.setdefault(node_item["parent"], []).append(node_item)
+    for ch_list in children_by_parent.values():
+        ch_list.sort(key=lambda x: (not x["dir"], x["name"].casefold()))
+
+    stack_exp=[(root, Path()) for root, _rname, _target in reversed(root_names)]
+    mapped_exp=0
+    while stack_exp:
+        _check(op)
+        n, rel = stack_exp.pop()
         safe_n = _safe_export(n["name"])
-        chosen.append((n, rel/safe_n))
+        cur_rel = rel / safe_n
+        mapped_exp += 1
+        if mapped_exp % BATCH_SIZE == 0:
+            time.sleep(0.001)
         if n["dir"]:
-            for child in s["nodes"]:
-                if child["parent"] == n["id"]: collect(child, rel/safe_n)
-    for root, _rname, _target in root_names:
-        collect(root,Path())
-    total=sum(n["size"] for n,_ in chosen if not n["dir"])
+            chosen_dirs.append(cur_rel)
+            for child in reversed(children_by_parent.get(n["id"], ())):
+                stack_exp.append((child, cur_rel))
+        else:
+            chosen_files.append((n, cur_rel))
+
+    total=sum(n["size"] for n,_ in chosen_files)
     if shutil.disk_usage(out).free < total+1024*1024: raise VaultError("Espacio insuficiente para exportar.")
     work=out/(".mixcoara-export-"+_id()); work.mkdir()
     _phase(op,"Descifrando y verificando",total)
+    op["files"]=0
+    op["files_total"]=len(chosen_files)
     try:
-        for n,rel in chosen:
-            _check(op); dest=work/rel
-            if n["dir"]: dest.mkdir(parents=True,exist_ok=True)
-            else:
-                dest.parent.mkdir(parents=True,exist_ok=True);op["current"]=n["name"]
+        for dir_rel in chosen_dirs:
+            _check(op)
+            (work/dir_rel).mkdir(parents=True,exist_ok=True)
+        total_exp_batches = max(1, (len(chosen_files) + BATCH_SIZE - 1) // BATCH_SIZE) if chosen_files else 0
+        for off_exp in range(0, len(chosen_files), BATCH_SIZE):
+            batch_exp = chosen_files[off_exp : off_exp + BATCH_SIZE]
+            batch_exp_num = (off_exp // BATCH_SIZE) + 1
+            op["stage"] = f"Lote {batch_exp_num}/{total_exp_batches} ({len(batch_exp)} archivos)"
+            for n,rel in batch_exp:
+                _check(op); dest=work/rel
+                dest.parent.mkdir(parents=True,exist_ok=True);op["current"]=str(rel)
                 blob=s["path"]/"d"/(n["id"]+".gcm")
                 if blob.is_symlink(): raise VaultError("Enlace no permitido en la bóveda.")
                 _crypt_file(s,blob,dest,n["id"],op,True)
@@ -1100,6 +1274,7 @@ def _export(s, ident, output, op, entries=None):
                     _fechas.preservar_fechas(float(n["mtime"]), dest)
                 op["files"]+=1
                 _rep_item(op,"OK",n["name"],str(out/rel),n["id"],n["size"])
+            time.sleep(0.002)
         _check(op)
         for _root, rname, target in root_names:
             if target.exists(): raise VaultError(f"El destino «{rname}» ya existe; no se sobrescribe.")
@@ -1116,11 +1291,11 @@ def _export(s, ident, output, op, entries=None):
 
 def start(sid, kind, source="", parent="", entry="", output="", sources=None, entries=None, delete_source=False, delete_skipped=False, new_parent="", new_name="", new_path=""):
     s=_session(sid)
-    if kind not in ("import","export","relocate"): raise VaultError("Operación no válida.")
+    if kind not in ("import","export","relocate","check_import"): raise VaultError("Operación no válida.")
     if any(x["path"]==s["path"] and x["busy"] for x in _sessions.values()):
         raise VaultError("Ya hay una operación sobre esta bóveda.")
     # No se permite una segunda sesión que pueda sobrescribir un índice obsoleto.
-    if sum(x["path"]==s["path"] for x in _sessions.values())>1:
+    if kind != "check_import" and sum(x["path"]==s["path"] for x in _sessions.values())>1:
         raise VaultError("Bloquea las otras sesiones de esta bóveda antes de modificarla.")
     s["busy"]=True; oid=_id()
     op={"report_path":"","phase":"Preparando","stage":"","done":0,"total":0,"files":0,"files_total":0,"current":"","start":time.monotonic(),"finished":False,"cancel":False,"error":"","result":{}}
@@ -1134,7 +1309,12 @@ def start(sid, kind, source="", parent="", entry="", output="", sources=None, en
     def run():
         err=""
         try:
-            if kind == "import":
+            if kind == "check_import":
+                with _guard:
+                    vpath = s["path"]
+                    bnodes = copy.deepcopy(s["nodes"])
+                op["result"]=_run_check_import(vpath,bnodes,source=source,parent=parent,sources=sources,op=op)
+            elif kind == "import":
                 op["result"]=_import(s,source,parent,op,sources=sources,delete_source=bool(delete_source),delete_skipped=bool(delete_skipped))
             elif kind == "export":
                 op["result"]=_export(s,entry,output,op,entries=entries)
@@ -1181,17 +1361,19 @@ def dispatch(action, payload="{}"):
     args = {}
     try:
         args=json.loads(payload)
-        with _guard:
-            funcs={
-                "create":create,"open":open_vault,"recover":recover,"list":list_entries,
-                "search":search_entries,"report":export_report,"list_dirs":list_dirs,
-                "mkdir":mkdir,"rename":rename_entry,"move":move_entries,"delete":delete_entry,
-                "relocate":relocate_vault,
-                "check_import":check_import,
-                "close":close,"start":start,"poll":poll,"cancel":cancel,"forget":forget
-            }
-            if action not in funcs: raise VaultError("Acción no válida.")
-            data=funcs[action](**args)
+        if action == "check_import":
+            data=check_import(**args)
+        else:
+            with _guard:
+                funcs={
+                    "create":create,"open":open_vault,"recover":recover,"list":list_entries,
+                    "search":search_entries,"report":export_report,"list_dirs":list_dirs,
+                    "mkdir":mkdir,"rename":rename_entry,"move":move_entries,"delete":delete_entry,
+                    "relocate":relocate_vault,
+                    "close":close,"start":start,"poll":poll,"cancel":cancel,"forget":forget
+                }
+                if action not in funcs: raise VaultError("Acción no válida.")
+                data=funcs[action](**args)
         if _reg is not None and action in ("create", "open", "recover", "close", "relocate"):
             _reg.info("local_vault_" + action + "_ok", ruta=args.get("path", ""), sid=data.get("session", args.get("sid", "")))
         return json.dumps({"ok":True,"data":data},ensure_ascii=False)

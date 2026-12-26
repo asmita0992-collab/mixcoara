@@ -71,7 +71,8 @@ data class LocalDirectoryState(
     val crumbs: List<Pair<String, String>> = emptyList(), val entries: List<DirectoryItem> = emptyList(),
     val searchQuery: String = "", val searchResults: List<DirectoryItem> = emptyList(),
     val busy: Boolean = false, val message: String = "", val error: String = "", val recovery: String = "",
-    val phase: String = "", val current: String = "", val done: Long = 0, val total: Long = 0,
+    val phase: String = "", val stage: String = "", val current: String = "",
+    val done: Long = 0, val total: Long = 0, val files: Int = 0, val filesTotal: Int = 0,
     val biometric: Boolean = false,
     val duplicatePrompt: LocalDuplicatePrompt? = null,
 )
@@ -356,43 +357,119 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
     private fun checkAndImport(path: String, deleteSource: Boolean) {
         val current = mutable.value
         if (current.busy || current.session.isBlank()) return
-        mutable.update { it.copy(busy = true, error = "", message = "", phase = "Revisando existentes", current = "") }
+        mutable.update {
+            it.copy(
+                busy = true,
+                error = "",
+                message = "",
+                phase = "Mapeando selección",
+                stage = "Analizando estructura en lotes de 50…",
+                current = "",
+                done = 0,
+                total = 0,
+                files = 0,
+                filesTotal = 0,
+            )
+        }
         viewModelScope.launch {
+            var backendFinished = false
+            var checkResult: JSONObject? = null
+            var wasCancelled = false
             try {
-                val data = withContext(Dispatchers.IO) {
+                val start = withContext(Dispatchers.IO) {
                     call(
-                        "check_import",
-                        JSONObject().put("sid", current.session).put("source", path.trim()).put("parent", current.parent),
+                        "start",
+                        JSONObject()
+                            .put("sid", current.session)
+                            .put("kind", "check_import")
+                            .put("source", path.trim())
+                            .put("parent", current.parent),
                     )
                 }
-                val arr = data.optJSONArray("existing")
-                val names = buildList {
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i)
-                            val label = o?.optString("rel_path")?.ifBlank { o.optString("name") }.orEmpty()
-                            if (label.isNotBlank()) add(label)
-                        }
-                    }
-                }
-                val newFiles = data.optInt("new_files", 0)
-                mutable.update { it.copy(busy = false, phase = "", current = "") }
-                if (names.isEmpty()) {
-                    transfer("import", path, "", "", deleteSource, false)
-                } else {
+                operation = start.getString("operation")
+                while (true) {
+                    delay(150)
+                    val p = withContext(Dispatchers.IO) { call("poll", JSONObject().put("oid", operation)) }
+                    val finished = p.optBoolean("finished")
+                    backendFinished = finished
                     mutable.update {
                         it.copy(
-                            duplicatePrompt = LocalDuplicatePrompt(
-                                existingNames = names,
-                                newFiles = newFiles,
-                                deleteSource = deleteSource,
-                                sourcePath = path,
-                            ),
+                            phase = p.optString("phase").ifBlank { "Mapeando selección" },
+                            stage = p.optString("stage"),
+                            current = p.optString("current"),
+                            files = p.optInt("files"),
+                            filesTotal = p.optInt("files_total"),
                         )
                     }
+                    if (finished) {
+                        wasCancelled = p.optBoolean("cancel")
+                        val errStr = p.optString("error")
+                        if (!wasCancelled && errStr.isNotEmpty()) error(errStr)
+                        checkResult = p.optJSONObject("result")
+                        break
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                mutable.update { it.copy(busy = false, phase = "", current = "", error = e.message ?: "No se pudo revisar el origen.") }
+                mutable.update {
+                    it.copy(
+                        busy = false,
+                        phase = "",
+                        stage = "",
+                        current = "",
+                        error = e.message ?: "No se pudo revisar el origen.",
+                    )
+                }
+                return@launch
+            } finally {
+                withContext(NonCancellable) {
+                    val oid = operation
+                    if (oid.isNotBlank()) {
+                        withContext(Dispatchers.IO) {
+                            if (!backendFinished) {
+                                runCatching { call("cancel", JSONObject().put("oid", oid)) }
+                                var attempts = 0
+                                while (!backendFinished && attempts < 200) {
+                                    backendFinished = runCatching {
+                                        call("poll", JSONObject().put("oid", oid)).optBoolean("finished")
+                                    }.getOrDefault(false)
+                                    if (!backendFinished) Thread.sleep(100)
+                                    attempts++
+                                }
+                            }
+                            runCatching { call("forget", JSONObject().put("oid", oid)) }
+                        }
+                    }
+                    operation = ""
+                }
+            }
+            mutable.update { it.copy(busy = false, phase = "", stage = "", current = "", files = 0, filesTotal = 0) }
+            if (wasCancelled || checkResult == null) return@launch
+            val arr = checkResult.optJSONArray("existing")
+            val names = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i)
+                        val label = o?.optString("rel_path")?.ifBlank { o.optString("name") }.orEmpty()
+                        if (label.isNotBlank()) add(label)
+                    }
+                }
+            }
+            val newFiles = checkResult.optInt("new_files", 0)
+            if (names.isEmpty()) {
+                transfer("import", path, "", "", deleteSource, false)
+            } else {
+                mutable.update {
+                    it.copy(
+                        duplicatePrompt = LocalDuplicatePrompt(
+                            existingNames = names,
+                            newFiles = newFiles,
+                            deleteSource = deleteSource,
+                            sourcePath = path,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -400,7 +477,19 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
     private fun transfer(kind: String, source: String, entry: String, output: String, deleteSource: Boolean = false, deleteSkipped: Boolean = false) {
         val current = mutable.value
         if (current.busy || current.session.isBlank()) return
-        mutable.update { it.copy(busy = true, error = "", message = "", phase = "Preparando", done = 0, total = 0) }
+        mutable.update {
+            it.copy(
+                busy = true,
+                error = "",
+                message = "",
+                phase = "Preparando",
+                stage = "",
+                done = 0,
+                total = 0,
+                files = 0,
+                filesTotal = 0,
+            )
+        }
         viewModelScope.launch {
             var backendFinished = false
             try {
@@ -416,7 +505,17 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
                     finished = p.optBoolean("finished")
                     backendFinished = finished
                     val total = p.optLong("total"); val done = p.optLong("done")
-                    mutable.update { it.copy(phase = p.optString("phase"), current = p.optString("current"), done = done, total = total) }
+                    mutable.update {
+                        it.copy(
+                            phase = p.optString("phase"),
+                            stage = p.optString("stage"),
+                            current = p.optString("current"),
+                            done = done,
+                            total = total,
+                            files = p.optInt("files"),
+                            filesTotal = p.optInt("files_total"),
+                        )
+                    }
                     MixcoaraForegroundService.update(getApplication(), p.optString("phase"), p.optString("current").ifBlank { "Bóveda local" },
                         if (total > 0) ((done.toDouble() / total) * 100).toInt().coerceIn(0, 100) else -1)
                     if (finished) {
@@ -444,7 +543,7 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
                     }
                     operation = ""
                     runCatching { MixcoaraForegroundService.stop(getApplication()) }
-                    mutable.update { it.copy(busy = false, phase = "", current = "") }
+                    mutable.update { it.copy(busy = false, phase = "", stage = "", current = "", files = 0, filesTotal = 0) }
                 }
             }
         }
@@ -485,7 +584,7 @@ internal fun localTreePath(uri: Uri): String {
 }
 
 /** Resuelve un documento individual (no un árbol) a su ruta en el almacenamiento interno. */
-private fun localFilePath(uri: Uri): String {
+internal fun localFilePath(uri: Uri): String {
     require(uri.authority == "com.android.externalstorage.documents") { "Selecciona un archivo del almacenamiento interno, no un proveedor en la nube." }
     val id = DocumentsContract.getDocumentId(uri)
     val parts = id.split(":", limit = 2)
@@ -904,12 +1003,23 @@ fun LocalDirectoryScreen(
     }
     if (state.busy) {
         AlertDialog(onDismissRequest = {}, title = { Text(state.phase.ifBlank { "Procesando bóveda local" }) }, text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(state.current)
+            if (state.stage.isNotBlank()) {
+                Text(state.stage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
+            if (state.current.isNotBlank()) {
+                Text(state.current)
+            }
             if (state.total > 0) {
                 val fraction = (state.done.toDouble() / state.total).toFloat().coerceIn(0f, 1f)
                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                Text("${(fraction * 100).toInt()}% · ${formatBytes(state.done)} de ${formatBytes(state.total)}")
-            } else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                val filesInfo = if (state.filesTotal > 0) " · ${state.files}/${state.filesTotal} archivos" else ""
+                Text("${(fraction * 100).toInt()}% · ${formatBytes(state.done)} de ${formatBytes(state.total)}$filesInfo")
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (state.filesTotal > 0) {
+                    Text("Archivos mapeados: ${state.filesTotal}", style = MaterialTheme.typography.bodySmall)
+                }
+            }
             Text("Los archivos originales no se borran.")
         } }, confirmButton = { TextButton(onClick = model::cancel) { Text("Cancelar operación de archivos") } })
     }

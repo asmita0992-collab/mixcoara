@@ -1,9 +1,9 @@
 ; Script de Inno Setup 6 para Mixcoara Desktop (Windows)
 ; Compilar vía desktop-app\build_exe.ps1 o:
-;   ISCC.exe /DAppVersion=3.1.1 desktop-app\installer\Mixcoara.iss
+;   ISCC.exe /DAppVersion=3.2.0 desktop-app\installer\Mixcoara.iss
 
 #ifndef AppVersion
-  #define AppVersion "3.1.1"
+  #define AppVersion "3.2.0"
 #endif
 
 #define AppName "Mixcoara"

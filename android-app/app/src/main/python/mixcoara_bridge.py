@@ -383,6 +383,29 @@ def comprobar_existentes_subida(session_id: str, local_paths_json: str, target_d
         return _respuesta(False, "upload_check_failed", str(ex))
 
 
+def iniciar_comprobacion_subida(
+    session_id: str, local_paths_json: str, target_dir_id: str = "", op_id: str = ""
+) -> str:
+    """Ejecuta el mapeo y revisión de existentes en segundo plano con progreso y cancelación."""
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        rutas = [Path(p) for p in json.loads(local_paths_json)]
+        uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+        oid = op_id or str(uuid.uuid4())
+
+        def tarea(prog, _op_tmp_dir: Path):
+            return nube.comprobar_existentes_subida(
+                dav, llaves, rutas, uuid_dir=uuid_dir, prog=prog
+            )
+
+        return _ejecutar_en_fondo(oid, tarea)
+    except Exception as ex:
+        registro.error("webdav_iniciar_comprobacion_subida_fallo", exc=ex)
+        return _respuesta(False, "upload_check_failed", str(ex))
+
+
 def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False, delete_skipped: bool = False) -> str:
     sesion = _sesion(session_id)
     dav = sesion["dav"]

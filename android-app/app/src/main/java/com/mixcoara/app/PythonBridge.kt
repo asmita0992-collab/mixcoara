@@ -40,6 +40,14 @@ class PythonBridge(context: Context) {
     ): BridgeResult =
         invoke("comprobar_existentes_subida", sessionId, localPathsJson, targetDirId)
 
+    fun startCheckUploadExisting(
+        sessionId: String,
+        localPathsJson: String,
+        targetDirId: String = "",
+        opId: String = "",
+    ): BridgeResult =
+        invoke("iniciar_comprobacion_subida", sessionId, localPathsJson, targetDirId, opId)
+
     fun uploadFile(
         sessionId: String,
         localPath: String,
