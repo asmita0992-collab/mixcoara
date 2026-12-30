@@ -188,7 +188,13 @@ private fun MixcoaraEntry(activity: FragmentActivity) {
                     if (cloudState.breadcrumbs.size > 1) {
                         cloud.navigateUp()
                     } else {
-                        cloud.lock()
+                        val sessionId = cloudState.sessionId
+                        if (
+                            sessionId == null ||
+                            !MixcoaraForegroundService.isMonitoring("cloud", sessionId)
+                        ) {
+                            cloud.lock()
+                        }
                         section = "home"
                     }
                 }
@@ -196,7 +202,15 @@ private fun MixcoaraEntry(activity: FragmentActivity) {
                     if (localState.crumbs.isNotEmpty()) {
                         localModel.up()
                     } else {
-                        localModel.lock { section = "home" }
+                        val sessionId = localState.session
+                        if (
+                            sessionId.isBlank() ||
+                            !MixcoaraForegroundService.isMonitoring("local", sessionId)
+                        ) {
+                            localModel.lock { section = "home" }
+                        } else {
+                            section = "home"
+                        }
                     }
                 }
                 AppTab.CONFIGURACION,
@@ -247,10 +261,15 @@ private fun MixcoaraEntry(activity: FragmentActivity) {
 
     fun goHome() {
         if (localState.busy || cloudState.activeProgress != null || (selectedTab == AppTab.EXPLORER && cloudState.busy)) return
-        localModel.lock {
-            if (cloudState.sessionId != null) cloud.lock()
-            section = "home"
+        val localSession = localState.session
+        val cloudSession = cloudState.sessionId
+        if (localSession.isBlank() || !MixcoaraForegroundService.isMonitoring("local", localSession)) {
+            localModel.lock()
         }
+        if (cloudSession != null && !MixcoaraForegroundService.isMonitoring("cloud", cloudSession)) {
+            cloud.lock()
+        }
+        section = "home"
     }
 
     Scaffold(

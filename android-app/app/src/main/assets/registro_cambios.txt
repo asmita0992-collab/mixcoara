@@ -3,6 +3,10 @@
 # Formato de cabecera: [Versión | Fecha]
 # Formato de cada cambio: - Descripción del cambio
 
+[3.2.5 | 30-12-2026]
+- Entrada automática para bóvedas locales y WebDAV: importa archivos y carpetas colocados directamente en la carpeta vigilada después de cinco minutos continuos sin cambios, conservando la estructura interna y eliminando el original solo tras confirmar la importación.
+- La vigilancia detecta cambios en cualquier nivel de las carpetas; si el elemento cambia durante la importación, falla o contiene elementos omitidos, conserva el original.
+
 [3.2.0 | 25-12-2026]
 - Mapeo ligero y procesamiento progresivo en lotes de 50 archivos para carpetas con muchos archivos o subcarpetas (Windows y Android, bóvedas locales y WebDAV): recorrido iterativo sin recursión profunda (os.scandir), lectura diferida de metadatos por lote y cifrado/subida/exportación de 50 en 50 archivos.
 - Bóvedas locales: guardado incremental atómico del índice cifrado (index.gcm) cada 50 archivos y detección de duplicados O(1) sin bloquear otras consultas.

@@ -845,6 +845,7 @@ class VaultTab(ctk.CTkFrame):
                     self.app.cloud_search_query = ""
                     self.app.cloud_selected_ids.clear()
                     self.app.cloud_screen = "VAULT"
+                    self.app.start_inbox_monitor("cloud", sid)
                     self._load_directory(sid, "", is_root=True)
                     if not quick_state["used"]:
                         self.app.after(250, lambda v=_vid, pw=phrase: offer_hello_if_needed(self.app, v, pw))
@@ -1022,6 +1023,7 @@ class VaultTab(ctk.CTkFrame):
             self.app.cloud_screen = "VAULT"
             self.app.cloud_visible = False
             if self.app.cloud_session_id:
+                self.app.start_inbox_monitor("cloud", self.app.cloud_session_id)
                 self._load_directory(self.app.cloud_session_id, "", is_root=True)
 
         cont_btn = make_primary_button(

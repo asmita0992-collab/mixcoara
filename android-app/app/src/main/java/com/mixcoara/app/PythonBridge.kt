@@ -164,6 +164,15 @@ class PythonBridge(context: Context) {
         invoke("cerrar_sesion", sessionId)
     }
 
+    fun closeLocalSession(sessionId: String): BridgeResult =
+        invoke("cerrar_boveda_local", sessionId)
+
+    fun startInboxMonitor(mode: String, sessionId: String): BridgeResult =
+        invoke("iniciar_monitor_entrada", mode, sessionId, downloadDir)
+
+    fun stopInboxMonitor(mode: String, sessionId: String): BridgeResult =
+        invoke("detener_monitor_entrada", mode, sessionId)
+
     private fun invoke(name: String, vararg args: Any): BridgeResult {
         val raw = module.callAttr(name, *args).toString()
         val json = JSONObject(raw)

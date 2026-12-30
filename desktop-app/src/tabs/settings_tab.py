@@ -452,6 +452,40 @@ class SettingsTab(ctk.CTkFrame):
             command=self._clean_temps,
         ).pack(side="left", fill="x", expand=True, padx=(6, 0))
 
+        ctk.CTkFrame(st_in, height=1, fg_color=theme.border_color).pack(fill="x", pady=14)
+        ctk.CTkLabel(
+            st_in,
+            text="Carpetas de entrada automática",
+            text_color=theme.on_surface,
+            font=font_body(13, bold=True),
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            st_in,
+            text="Al abrir una bóveda, Mixcoara vigila su carpeta de entrada e importa los archivos en la raíz. Tras 5 minutos continuos sin cambios, cifra los archivos y elimina cada original solo después de confirmar el éxito. Durante la espera, los archivos siguen en claro; no uses una carpeta sincronizada por otra aplicación.",
+            text_color=theme.on_surface_variant,
+            font=font_small(11),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        ).pack(fill="x", pady=(3, 8))
+        (dl_dir / "Entrada local").mkdir(parents=True, exist_ok=True)
+        (dl_dir / "Entrada nube").mkdir(parents=True, exist_ok=True)
+        inbox_row = ctk.CTkFrame(st_in, fg_color="transparent")
+        inbox_row.pack(fill="x")
+        make_secondary_button(
+            inbox_row,
+            theme,
+            text="Abrir entrada local",
+            command=lambda: open_in_explorer(dl_dir / "Entrada local"),
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        make_secondary_button(
+            inbox_row,
+            theme,
+            text="Abrir entrada nube",
+            command=lambda: open_in_explorer(dl_dir / "Entrada nube"),
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
         # --- Desbloqueo rápido (Windows Hello / PIN) ---
         render_quick_unlock_card(body, self.app, self._render_subtab)
 

@@ -169,12 +169,14 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
             }
             val sessionId = result.data?.optString("session_id").orEmpty()
             verifiedVaultPassword = passphrase
+            val monitorStarted =
+                MixcoaraForegroundService.startInboxMonitoring(getApplication(), "cloud", sessionId)
             _state.update {
                 it.copy(
                     screen = AppScreen.VAULT,
                     busy = true,
                     sessionId = sessionId,
-                    error = null,
+                    error = if (monitorStarted) null else "La bóveda se abrió, pero no se pudo iniciar su monitor de entrada.",
                     message = "Leyendo la raíz cifrada…",
                 )
             }
@@ -230,6 +232,11 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
             )
         }
         loadRootDirectory(sessionId)
+        if (!MixcoaraForegroundService.startInboxMonitoring(getApplication(), "cloud", sessionId)) {
+            _state.update {
+                it.copy(error = "La bóveda se abrió, pero no se pudo iniciar su monitor de entrada.")
+            }
+        }
     }
 
     fun toggleVaultVisibility() {
@@ -302,7 +309,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     fun editConnection() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let(::closeCloudSession)
         _state.update {
             it.copy(
                 screen = AppScreen.CONNECTION,
@@ -325,7 +332,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     fun lock() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let(::closeCloudSession)
         _state.update {
             it.copy(
                 screen = AppScreen.UNLOCK,
@@ -344,11 +351,16 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     fun retrySelfTest() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let(::closeCloudSession)
         _state.value.let {
             _state.value = MixcoaraUiState(config = it.config)
         }
         runSelfTest()
+    }
+
+    private fun closeCloudSession(sessionId: String) {
+        MixcoaraForegroundService.stopInboxMonitoring(getApplication(), "cloud", sessionId)
+        viewModelScope.launch(Dispatchers.IO) { bridge.close(sessionId) }
     }
 
     private fun loadRootDirectory(sessionId: String) {
@@ -362,6 +374,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
                          error = result.message.ifBlank { "No se pudo leer la bóveda." },
                      )
                  }
+
                  return@launch
              }
             val dirId = result.data?.optString("directory_id").orEmpty()
@@ -1658,7 +1671,11 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let { sessionId ->
+            if (!MixcoaraForegroundService.isMonitoring("cloud", sessionId)) {
+                Thread { runCatching { bridge.close(sessionId) } }.start()
+            }
+        }
         super.onCleared()
     }
 }

@@ -5,7 +5,7 @@ mixcoara_info.py - Versión, descripción de la app y registro de cambios.
 Para publicar una versión nueva: sube VERSION y agrega un bloque ARRIBA de CAMBIOS.
 """
 
-VERSION = "3.2.0"
+VERSION = "3.2.5"
 
 DESCRIPCION = [
     ("¿Qué es Mixcoara?",
@@ -54,6 +54,12 @@ DESCRIPCION = [
      "• Acceso biométrico: guarda la frase en el Keystore de Android y la libera solo con tu huella "
      "o rostro. Si cambias la frase, se actualiza sola."),
 
+    ("Entrada automática",
+     "Al abrir una bóveda, Mixcoara vigila su carpeta de entrada. Importa archivos y carpetas "
+     "colocados directamente allí después de cinco minutos continuos sin cambios; conserva la "
+     "estructura interna de cada carpeta y elimina el original solo tras confirmar la importación. "
+     "Durante la espera, los archivos permanecen en claro."),
+
     ("Segundo plano y avisos",
      "Para transferencias pesadas, la app pide ignorar la optimización de batería, permiso de "
      "notificaciones y permiso de superposición. Mientras trabaja muestra una notificación fija "
@@ -93,6 +99,10 @@ DESCRIPCION = [
 
 # El más reciente primero. Formato: (versión, fecha, [cambios])
 CAMBIOS = [
+    ("3.2.5", "30-12-2026", [
+        "Entrada automática para bóvedas locales y WebDAV: importa archivos y carpetas colocados directamente en la carpeta vigilada después de cinco minutos continuos sin cambios, conservando la estructura interna y eliminando el original solo tras confirmar la importación.",
+        "La vigilancia detecta cambios en cualquier nivel de las carpetas; si el elemento cambia durante la importación, falla o contiene elementos omitidos, conserva el original.",
+    ]),
     ("3.2.0", "25-12-2026", [
         "Mapeo ligero y procesamiento progresivo en lotes de 50 archivos para carpetas con muchos archivos o subcarpetas (Windows y Android, bóvedas locales y WebDAV): "
         "recorrido iterativo sin recursión profunda (os.scandir), lectura diferida de metadatos por lote y cifrado/subida/exportación en lotes de 50 archivos.",

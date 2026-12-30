@@ -102,6 +102,15 @@ def close_session(session_id: str) -> BridgeResponse:
     return _parse_bridge(bridge.cerrar_sesion(session_id))
 
 
+def close_local_session(session_id: str) -> BridgeResponse:
+    return _parse_bridge(bridge.cerrar_boveda_local(session_id))
+
+
+def start_inbox_monitor(mode: str, session_id: str) -> BridgeResponse:
+    return _parse_bridge(
+        bridge.iniciar_monitor_entrada(mode, session_id, _download_str())
+    )
+
 def list_directory(session_id: str, directory_id: str = "") -> BridgeResponse:
     return _parse_bridge(bridge.listar(session_id, directory_id))
 

@@ -68,6 +68,7 @@ class MixcoaraDesktopApp(ctk.CTk):
         self.prevent_sleep: bool = self.store.load_prevent_sleep()
         self._busy_ops: int = 0
         self._status_text: str = ""
+        self._inbox_monitor_paths: Dict[str, str] = {}
 
         # Estado WebDAV
         saved_cfg = self.store.load_config()
@@ -243,6 +244,34 @@ class MixcoaraDesktopApp(ctk.CTk):
     def set_prevent_sleep_pref(self, enabled: bool) -> None:
         self.prevent_sleep = bool(enabled)
         self.store.save_prevent_sleep(self.prevent_sleep)
+
+    def start_inbox_monitor(self, mode: str, session_id: str) -> None:
+        self._inbox_monitor_paths[mode] = "iniciando"
+
+        def _worker() -> None:
+            res = backend.start_inbox_monitor(mode, session_id)
+
+            def _done() -> None:
+                if res.ok:
+                    path = str((res.data or {}).get("path") or "")
+                    self._inbox_monitor_paths[mode] = path
+                    if path:
+                        self.set_status(
+                            f"Entrada {mode}: {path} · importa tras 5 minutos sin cambios"
+                        )
+                else:
+                    self._inbox_monitor_paths.pop(mode, None)
+                    MessageModal(
+                        self,
+                        self.theme,
+                        "No se pudo vigilar la carpeta de entrada",
+                        res.message or "No se pudo iniciar el monitor de entrada.",
+                        is_error=True,
+                    )
+
+            self.run_on_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # ------------------------------------------------------------------
     # Render raíz: Inicio vs Espacio de trabajo (5 pestañas)
@@ -517,7 +546,22 @@ class MixcoaraDesktopApp(ctk.CTk):
     def lock_cloud_vault(self, go_unlock: bool = True, rerender: bool = True) -> None:
         sid = self.cloud_session_id
         if sid:
-            threading.Thread(target=lambda: backend.close_session(sid), daemon=True).start()
+            def _close_cloud() -> None:
+                res = backend.close_session(sid)
+                if res.ok:
+                    self.run_on_ui(lambda: self._inbox_monitor_paths.pop("cloud", None))
+                else:
+                    self.run_on_ui(
+                        lambda: MessageModal(
+                            self,
+                            self.theme,
+                            "No se pudo detener el monitor",
+                            res.message or "La bóveda sigue abierta mientras termina la importación.",
+                            is_error=True,
+                        )
+                    )
+
+            threading.Thread(target=_close_cloud, daemon=True).start()
         self.cloud_session_id = None
         self.cloud_verified_password = None
         self.cloud_visible = False
@@ -536,9 +580,22 @@ class MixcoaraDesktopApp(ctk.CTk):
     def lock_local_vault(self, rerender: bool = True) -> None:
         sid = self.local_session_id
         if sid:
-            threading.Thread(
-                target=lambda: backend.local_dispatch("close", {"sid": sid}), daemon=True
-            ).start()
+            def _close_local() -> None:
+                res = backend.close_local_session(sid)
+                if res.ok:
+                    self.run_on_ui(lambda: self._inbox_monitor_paths.pop("local", None))
+                else:
+                    self.run_on_ui(
+                        lambda: MessageModal(
+                            self,
+                            self.theme,
+                            "No se pudo detener el monitor",
+                            res.message or "La bóveda sigue abierta mientras termina la importación.",
+                            is_error=True,
+                        )
+                    )
+
+            threading.Thread(target=_close_local, daemon=True).start()
         self.local_session_id = ""
         self.local_verified_password = None
         self.local_path = ""
@@ -685,6 +742,10 @@ class MixcoaraDesktopApp(ctk.CTk):
                 "Cancela o espera a que termine la operación actual antes de cerrar Mixcoara.",
             )
             return
+        if self._inbox_monitor_paths:
+            self.iconify()
+            self.set_status("Monitor de entrada activo; Mixcoara permanece abierta en segundo plano.")
+            return
         self._closing = True
         self.cloud_verified_password = None
         self.local_verified_password = None
@@ -693,7 +754,7 @@ class MixcoaraDesktopApp(ctk.CTk):
             if self.cloud_session_id:
                 backend.close_session(self.cloud_session_id)
             if self.local_session_id:
-                backend.local_dispatch("close", {"sid": self.local_session_id})
+                backend.close_local_session(self.local_session_id)
         except Exception:
             pass
         self.destroy()

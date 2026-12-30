@@ -1392,16 +1392,17 @@ def subir_carpeta(dav: ClienteWebDAV, llaves: Llaves, carpeta: Path,
 
     archivos_lista: List[Tuple[Path, str, str, int]] = mapa["archivos_lista"]
     subcarpetas: List[str] = mapa["subcarpetas"]
-    if not archivos_lista and not subcarpetas:
-        raise ErrorBoveda("La carpeta seleccionada está vacía.")
-
     total_bytes = int(mapa.get("bytes_cifrados") or 0)
     prog.iniciar("Subiendo", len(archivos_lista), resumen["carpetas"], total_bytes)
     res = {
         "ok": 0,
         "carpetas": 0,
         "fallidos": [],
-        "omitidos": [],
+        "omitidos": (
+            [f"{resumen['omitidos']} elemento(s) oculto(s) o no admitido(s)"]
+            if resumen.get("omitidos")
+            else []
+        ),
         "verificados": 0,
         "segundos_validacion": 0.0,
         "segundos_preparacion": 0.0,

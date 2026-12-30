@@ -115,8 +115,12 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
                 val storedPath = data.getString("path")
                 recent.edit().putStringSet("paths", recentPaths().toSet() + storedPath).apply()
                 if (recovery.isNotBlank()) VaultBiometrics.remove(getApplication(), VaultBiometrics.localScope(storedPath))
+                val sessionId = data.getString("session")
+                val monitorStarted =
+                    MixcoaraForegroundService.startInboxMonitoring(getApplication(), "local", sessionId)
                 mutable.update { LocalDirectoryState(session = data.getString("session"), path = storedPath,
-                    recovery = data.optString("recovery", ""), biometric = VaultBiometrics.has(getApplication(), VaultBiometrics.localScope(storedPath))) }
+                    recovery = data.optString("recovery", ""), biometric = VaultBiometrics.has(getApplication(), VaultBiometrics.localScope(storedPath)),
+                    error = if (monitorStarted) "" else "La bóveda se abrió, pero no se pudo iniciar su monitor de entrada.") }
                 reload()
             } catch (e: Exception) { mutable.update { it.copy(busy = false, phase = "", error = e.message ?: "No se pudo abrir la bóveda local.") } }
         }
@@ -147,7 +151,9 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
         if (sid.isBlank()) { after(); return }
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { call("close", JSONObject().put("sid", sid)) }
+                MixcoaraForegroundService.stopInboxMonitoring(getApplication(), "local", sid)
+                val result = withContext(Dispatchers.IO) { bridge.closeLocalSession(sid) }
+                if (!result.ok) error(result.message.ifBlank { "No se pudo detener el monitor de entrada." })
                 verifiedPassword = null
                 mutable.value = LocalDirectoryState()
                 after()
@@ -561,10 +567,20 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
                 runCatching { call("cancel", JSONObject().put("oid", oid)) }
                 repeat(300) {
                     val done = runCatching { call("poll", JSONObject().put("oid", oid)).optBoolean("finished") }.getOrDefault(true)
-                    if (done) { runCatching { call("close", JSONObject().put("sid", sid)) }; return@Thread }
+                    if (done) {
+                        if (sid.isNotBlank() && !MixcoaraForegroundService.isMonitoring("local", sid)) {
+                            runCatching { bridge.closeLocalSession(sid) }
+                        }
+                        return@Thread
+                    }
                     Thread.sleep(100)
                 }
-            } else if (sid.isNotBlank()) runCatching { call("close", JSONObject().put("sid", sid)) }
+            } else if (
+                sid.isNotBlank() &&
+                !MixcoaraForegroundService.isMonitoring("local", sid)
+            ) {
+                runCatching { bridge.closeLocalSession(sid) }
+            }
         }.start()
         super.onCleared()
     }

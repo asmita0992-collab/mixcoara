@@ -938,6 +938,7 @@ class LocalTab(ctk.CTkFrame):
                 self.app.local_selected_ids.clear()
                 self.app.local_visible = False
                 self.app.local_search_query = ""
+                self.app.start_inbox_monitor("local", self.app.local_session_id)
                 self._reload_entries()
 
                 rec_key = str(data.get("recovery") or "")
