@@ -16,6 +16,7 @@ data class VaultEntry(
     val id: String,
     val size: Long,
     val parentId: String,
+    val mtime: Double = 0.0,
 )
 
 data class BreadcrumbNode(val id: String, val name: String)
@@ -49,6 +50,14 @@ data class TransferSummary(
     val elapsedSec: Double,
     val destination: String,
     val errors: List<String> = emptyList(),
+    val skipped: List<String> = emptyList(),
+)
+
+data class DuplicateUploadPrompt(
+    val existingNames: List<String>,
+    val newFiles: Int,
+    val deleteSource: Boolean,
+    val onProceed: (deleteSkipped: Boolean) -> Unit,
 )
 
 enum class AppTab { EXPLORER, LOCAL_VAULT, CONFIGURACION, LOGS, ABOUT }
@@ -69,6 +78,7 @@ data class MixcoaraUiState(
     val selectedEntryIds: Set<String> = emptySet(),
     val activeProgress: TransferProgress? = null,
     val transferSummary: TransferSummary? = null,
+    val duplicatePrompt: DuplicateUploadPrompt? = null,
     val cryptoReady: Boolean = false,
     val logText: String = "",
     val biometricEnabled: Boolean = false,

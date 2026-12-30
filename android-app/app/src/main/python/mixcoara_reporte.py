@@ -59,9 +59,7 @@ def _tam_logico_archivo(dav: ClienteWebDAV, uuid_arch: str) -> int:
     for nombre, es_dir, tam in dav.listar_detalle(f"d/{uuid_arch}"):
         if es_dir:
             continue
-        if nombre.endswith(".part"):
-            total += max(0, tam - mn.GCM_NONCE_SIZE - mn.GCM_TAG_SIZE)
-        elif nombre == f"{uuid_arch}.bin":
+        if nombre.endswith(".part") or nombre == f"{uuid_arch}.bin" or nombre == "local.gcm":
             total += max(0, tam - mn.GCM_NONCE_SIZE - mn.GCM_TAG_SIZE)
     return total
 
@@ -94,8 +92,7 @@ def _recorrer(dav: ClienteWebDAV, llaves: Llaves, uuid_dir: str,
             continue
         ruta = (prefijo.rstrip("/") + "/" + nombre).lstrip("/")
         hijos = dav.listar_detalle(f"d/{uuid_hijo}")
-        es_archivo = any(n == f"{uuid_hijo}.bin" and not d for n, d, _ in hijos) or \
-                     any(n.endswith(".part") and not d for n, d, _ in hijos)
+        es_archivo = any((n == f"{uuid_hijo}.bin" or n.endswith(".part") or n == "local.gcm") and not d for n, d, _ in hijos)
         if es_archivo:
             salida.append((uuid_hijo, "file", _tam_logico_archivo(dav, uuid_hijo), ruta))
         else:
@@ -208,6 +205,66 @@ def volcar_reporte_completo(dav: ClienteWebDAV, llaves: Llaves,
 
     cab = f"Raíz UUID         : {llaves.root_uuid}"
     return _escribir(destino, filas, cab, formato)
+
+
+def volcar_reporte_local(nodes: list, vault_path: Path, vault_id: str,
+                         destino: Optional[Path] = None,
+                         formato: str = "arbol") -> Path:
+    """Genera el .txt completo de una bóveda local (MIXCOARA-DIRECTORY-1)."""
+    mapping = {n["id"]: n for n in nodes}
+
+    def _ruta_de(n: dict) -> str:
+        partes = [str(n["name"])]
+        padre = n.get("parent") or ""
+        vistos = {n["id"]}
+        while padre and padre in mapping and padre not in vistos:
+            vistos.add(padre)
+            partes.append(str(mapping[padre]["name"]))
+            padre = mapping[padre].get("parent") or ""
+        return "/".join(reversed(partes))
+
+    filas: List[Tuple[str, str, int, str]] = []
+    for n in nodes:
+        tipo = "dir" if n.get("dir") else "file"
+        tam = 0 if tipo == "dir" else int(n.get("size") or 0)
+        filas.append((str(n["id"]), tipo, tam, _ruta_de(n)))
+
+    filas.sort(key=lambda x: (x[1] != "dir", x[3].lower()))
+
+    if destino is None:
+        sufijo = datetime.now().strftime("%Y%m%d_%H%M%S")
+        nombre_limpio = "".join(c if c.isalnum() or c in "-_" else "_" for c in (vault_path.name or "local"))[:40]
+        destino = _carpeta_reportes() / f"boveda_local_{nombre_limpio}_{sufijo}.txt"
+
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    total_archivos = sum(1 for _u, t, _s, _r in filas if t == "file")
+    total_carpetas = sum(1 for _u, t, _s, _r in filas if t == "dir")
+
+    with open(destino, "w", encoding="utf-8") as f:
+        f.write("=== Reporte de bóveda local Mixcoara ===\n")
+        f.write(f"Fecha y hora      : {_fmt_ts()}\n")
+        f.write(f"Ubicación local   : {vault_path}\n")
+        f.write(f"ID de bóveda      : {vault_id}\n")
+        f.write(f"Total             : {len(filas)} entradas "
+                f"({total_archivos} archivos, {total_carpetas} carpetas)\n\n")
+
+        if formato in ("arbol", "solo_rutas"):
+            f.write("Estructura de la bóveda:\n")
+            f.write(_generar_arbol(filas) + "\n\n")
+
+        if formato in ("arbol", "tabla"):
+            f.write("ID del contenido (para recuperación manual):\n")
+            f.write("ID\tTIPO\tTAMAÑO\tRUTA_LÓGICA\n")
+            for uid, tipo, tam, ruta in filas:
+                f.write(f"{uid}\t{tipo}\t{tam}\t{ruta}\n")
+            f.write("\n")
+
+        if formato == "solo_rutas":
+            f.write("Rutas lógicas (una por línea):\n")
+            for _uid, _tipo, _tam, ruta in filas:
+                f.write(f"{ruta}\n")
+
+    return destino
 
 
 def anotar_en_reporte(ruta_local: Path, id_fisico: str, tipo: str = "file",

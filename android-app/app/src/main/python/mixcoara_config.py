@@ -33,6 +33,8 @@ ESTADO_LECTURA = ""
 
 
 def es_android() -> bool:
+    if os.name == "nt":
+        return False
     return bool(os.environ.get("MIXCOARA_PRIVATE_DIR")) or Path("/storage/emulated/0/Download").parent.is_dir()
 
 

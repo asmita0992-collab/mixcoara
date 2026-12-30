@@ -13,16 +13,23 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import mixcoara_claves as claves
+import mixcoara_inbox as inbox
+import mixcoara_info as info
+import mixcoara_local_vault as local_vault
 import mixcoara_menu as menu
 import mixcoara_nube as nube
 import mixcoara_registro as registro
 import mixcoara_reporte as reporte
+import mixcoara_reporte_ops as reporte_ops
 import mixcoara_seguridad as seguridad
 
 _sesiones: Dict[str, Dict[str, Any]] = {}
 _lock = threading.RLock()
 _operaciones: Dict[str, "ProgresoOperacion"] = {}
 _op_lock = threading.RLock()
+_inbox_monitors: Dict[tuple[str, str], inbox.InboxMonitor] = {}
+_inbox_lock = threading.RLock()
+_session_operation_locks: Dict[str, threading.RLock] = {}
 
 
 class OperacionCancelada(Exception):
@@ -38,11 +45,23 @@ class ProgresoOperacion(nube.Progreso):
         self.resultado: Any = None
         super().__init__()
         self.op_id = op_id
+        self.reporte = None
+        self._rep_hechos = 0
+        self.report_path = ""
 
     def refrescar(self, forzar: bool = False):
         if self.cancelado:
             raise OperacionCancelada("Operación cancelada por el usuario.")
         super().refrescar(forzar)
+        rep = getattr(self, "reporte", None)
+        if rep is not None:
+            try:
+                hechos = int(self.archivos_hechos)
+                while self._rep_hechos < hechos:
+                    self._rep_hechos += 1
+                    rep.item("OK", str(self.actual or ""), "", "", 0, "elemento completado")
+            except Exception:
+                pass
 
     def serializar(self) -> Dict[str, Any]:
         return {
@@ -67,6 +86,7 @@ class ProgresoOperacion(nube.Progreso):
             "terminado": bool(self.terminado),
             "error": self.error,
             "resultado": self.resultado,
+            "report_path": self.report_path,
         }
 
 
@@ -100,6 +120,13 @@ def _sesion(session_id: str) -> Dict[str, Any]:
     if sesion is None:
         raise claves.ErrorBoveda("La sesión expiró. Desbloquea nuevamente la bóveda.")
     return sesion
+
+
+def _serializar_operacion(session_id: str, operation):
+    with _lock:
+        lock = _session_operation_locks.setdefault(session_id, threading.RLock())
+    with lock:
+        return operation()
 
 
 def _validar_acceso(dav: nube.ClienteWebDAV) -> None:
@@ -171,6 +198,7 @@ def self_test(private_dir: str, download_dir: str) -> str:
             },
         )
     except Exception as ex:
+        registro.error("self_test_fallo", exc=ex)
         return _respuesta(False, "crypto_self_test_failed", f"{type(ex).__name__}: {ex}")
 
 
@@ -182,12 +210,14 @@ def comprobar_boveda(
         dav = _cliente(config_json)
         _validar_acceso(dav)
         existe = nube.boveda_existe(dav)
+        registro.info("webdav_comprobar_ok", carpeta=dav.carpeta, existe=existe)
         return _respuesta(
             True,
             "vault_found" if existe else "vault_missing",
             data={"exists": existe},
         )
     except Exception as ex:
+        registro.error("webdav_comprobar_fallo", exc=ex)
         return _respuesta(False, "connection_failed", str(ex))
 
 
@@ -206,8 +236,10 @@ def abrir_boveda(
         with _lock:
             _sesiones.clear()
             _sesiones[session_id] = {"dav": dav, "llaves": llaves}
+        registro.info("webdav_abrir_ok", carpeta=dav.carpeta)
         return _respuesta(True, "vault_opened", data={"session_id": session_id})
     except Exception as ex:
+        registro.error("webdav_abrir_fallo", exc=ex)
         return _respuesta(False, "unlock_failed", str(ex))
 
 
@@ -226,6 +258,7 @@ def crear_boveda(
         with _lock:
             _sesiones.clear()
             _sesiones[session_id] = {"dav": dav, "llaves": llaves}
+        registro.info("webdav_crear_ok", carpeta=dav.carpeta)
         return _respuesta(
             True,
             "vault_created",
@@ -235,6 +268,7 @@ def crear_boveda(
             },
         )
     except Exception as ex:
+        registro.error("webdav_crear_fallo", exc=ex)
         return _respuesta(False, "create_failed", str(ex))
 
 
@@ -255,6 +289,7 @@ def listar(session_id: str, directory_id: str = "") -> str:
                     "id": entrada.uuid,
                     "size": entrada.tamano,
                     "parent_id": entrada.padre,
+                    "mtime": float(getattr(entrada, "mtime", 0.0) or 0.0),
                 }
                 for entrada in entradas
             ],
@@ -262,17 +297,147 @@ def listar(session_id: str, directory_id: str = "") -> str:
         }
         return _respuesta(True, "directory_listed", data=data)
     except Exception as ex:
+        registro.error("webdav_listar_fallo", exc=ex, directory_id=directory_id)
         return _respuesta(False, "list_failed", str(ex))
 
 
 def cerrar_sesion(session_id: str) -> str:
+    stopped = json.loads(detener_monitor_entrada("cloud", session_id))
+    if not stopped.get("ok"):
+        return _respuesta(False, str(stopped.get("code") or "inbox_monitor_busy"), str(stopped.get("message") or "El monitor sigue ocupado."))
     with _lock:
         _sesiones.pop(session_id, None)
+        _session_operation_locks.pop(session_id, None)
     return _respuesta(True, "session_closed")
 
 
-def _ejecutar_en_fondo(op_id: str, tarea):
+def cerrar_boveda_local(session_id: str) -> str:
+    stopped = json.loads(detener_monitor_entrada("local", session_id))
+    if not stopped.get("ok"):
+        return _respuesta(False, str(stopped.get("code") or "inbox_monitor_busy"), str(stopped.get("message") or "El monitor sigue ocupado."))
+    try:
+        local_vault.close(session_id)
+        return _respuesta(True, "session_closed")
+    except Exception as ex:
+        registro.error("local_vault_close_fallo", exc=ex)
+        return _respuesta(False, "session_close_failed", str(ex))
+
+
+def _importar_elemento_entrada(mode: str, session_id: str, path: Path) -> bool:
+    is_directory = path.is_dir()
+    if mode == "local":
+        started = local_vault.start(
+            session_id,
+            "import",
+            source=str(path),
+            parent="",
+            delete_source=False,
+        )
+        operation_id = str(started["operation"])
+        try:
+            while True:
+                progress = local_vault.poll(operation_id)
+                if progress.get("finished"):
+                    if progress.get("error"):
+                        raise claves.ErrorBoveda(str(progress["error"]))
+                    result = progress.get("result") or {}
+                    imported = int(result.get("files", 0)) > 0 or is_directory
+                    return imported and not result.get("skipped")
+                time.sleep(0.1)
+        finally:
+            local_vault.forget(operation_id)
+
+    session = _sesion(session_id)
+    operation_id = str(uuid.uuid4())
+    start_upload = subir_carpeta if is_directory else subir_archivo
+    started = json.loads(
+        start_upload(
+            session_id,
+            str(path),
+            True,
+            session["llaves"].root_uuid,
+            operation_id,
+            delete_source=False,
+        )
+    )
+    if not started.get("ok"):
+        raise claves.ErrorBoveda(str(started.get("message") or "No se pudo iniciar la subida."))
+    while True:
+        progress = json.loads(obtener_progreso(operation_id))
+        if not progress.get("ok"):
+            raise claves.ErrorBoveda(str(progress.get("message") or "No se pudo leer el progreso."))
+        data = progress.get("data") or {}
+        if data.get("terminado"):
+            with _op_lock:
+                _operaciones.pop(operation_id, None)
+            if data.get("error"):
+                raise claves.ErrorBoveda(str(data["error"]))
+            result = data.get("resultado") or {}
+            imported = int(result.get("ok", 0)) > 0 or (
+                is_directory and int(result.get("carpetas", 0)) > 0
+            )
+            return imported and not result.get("fallidos") and not result.get("omitidos")
+        time.sleep(0.1)
+
+
+def iniciar_monitor_entrada(mode: str, session_id: str, download_dir: str) -> str:
+    if mode not in ("local", "cloud"):
+        return _respuesta(False, "invalid_inbox_mode", "El destino de la carpeta de entrada no es válido.")
+    try:
+        if mode == "local":
+            local_vault.get_session_info(session_id)
+        else:
+            _sesion(session_id)
+        path = inbox.inbox_directory(download_dir, mode)
+        key = (mode, session_id)
+        with _inbox_lock:
+            current = _inbox_monitors.get(key)
+            if current is not None:
+                return _respuesta(True, "inbox_monitor_started", data={"path": str(path)})
+
+            def on_error(source: Path, error: Exception) -> None:
+                registro.error("inbox_import_fallo", exc=error, archivo=str(source), destino=mode)
+
+            monitor = inbox.InboxMonitor(
+                path,
+                lambda source: _importar_elemento_entrada(mode, session_id, source),
+                on_error=on_error,
+            )
+            _inbox_monitors[key] = monitor
+            monitor.start()
+        registro.info("inbox_monitor_iniciado", destino=mode, carpeta=str(path))
+        return _respuesta(True, "inbox_monitor_started", data={"path": str(path)})
+    except Exception as ex:
+        registro.error("inbox_monitor_inicio_fallo", exc=ex, destino=mode)
+        return _respuesta(False, "inbox_monitor_start_failed", str(ex))
+
+
+def detener_monitor_entrada(
+    mode: str, session_id: str, timeout: Optional[float] = None
+) -> str:
+    key = (mode, session_id)
+    with _inbox_lock:
+        monitor = _inbox_monitors.get(key)
+    if monitor is None:
+        return _respuesta(True, "inbox_monitor_stopped")
+    stopped = monitor.stop(timeout)
+    if stopped:
+        with _inbox_lock:
+            if _inbox_monitors.get(key) is monitor:
+                _inbox_monitors.pop(key, None)
+        registro.info("inbox_monitor_detenido", destino=mode)
+        return _respuesta(True, "inbox_monitor_stopped")
+    return _respuesta(False, "inbox_monitor_busy", "Espera a que termine el cifrado o la subida para detener la vigilancia.")
+
+
+def _ejecutar_en_fondo(op_id: str, tarea, tipo_reporte: str = "", boveda: str = "", destino: str = ""):
     prog = ProgresoOperacion(op_id)
+    if tipo_reporte:
+        try:
+            prog.reporte = reporte_ops.OperationReport(tipo_reporte, "webdav", op_id, boveda=boveda, destino=destino)
+            prog.report_path = str(prog.reporte.path or "")
+        except Exception:
+            prog.reporte = None
     op_tmp_dir = nube.directorio_temporal() / f"op_{op_id}"
     op_tmp_dir.mkdir(parents=True, exist_ok=True)
     with _op_lock:
@@ -289,6 +454,16 @@ def _ejecutar_en_fondo(op_id: str, tarea):
             prog.error = f"{type(ex).__name__}: {ex}"
             registro.error("operacion_fondo_fallo", op_id=op_id, exc=ex)
         finally:
+            if prog.reporte is not None:
+                try:
+                    if prog.error and not prog.cancelado:
+                        prog.reporte.item("ERROR", str(prog.actual or ""), "", "", 0, prog.error)
+                    prog.reporte.cerrar(
+                        "CANCELADO" if prog.cancelado else ("ERROR" if prog.error else "COMPLETADO"),
+                        prog.error or "",
+                    )
+                except Exception:
+                    pass
             cancelado_previo = prog.cancelado
             try:
                 prog.cancelado = False
@@ -328,7 +503,44 @@ def cancelar_operacion(op_id: str) -> str:
     return _respuesta(True, "cancellation_requested")
 
 
-def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str) -> str:
+def comprobar_existentes_subida(session_id: str, local_paths_json: str, target_dir_id: str = "") -> str:
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        rutas = [Path(p) for p in json.loads(local_paths_json)]
+        uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+        data = nube.comprobar_existentes_subida(dav, llaves, rutas, uuid_dir=uuid_dir)
+        return _respuesta(True, "upload_check_ok", data=data)
+    except Exception as ex:
+        registro.error("webdav_comprobar_subida_fallo", exc=ex)
+        return _respuesta(False, "upload_check_failed", str(ex))
+
+
+def iniciar_comprobacion_subida(
+    session_id: str, local_paths_json: str, target_dir_id: str = "", op_id: str = ""
+) -> str:
+    """Ejecuta el mapeo y revisión de existentes en segundo plano con progreso y cancelación."""
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        rutas = [Path(p) for p in json.loads(local_paths_json)]
+        uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+        oid = op_id or str(uuid.uuid4())
+
+        def tarea(prog, _op_tmp_dir: Path):
+            return nube.comprobar_existentes_subida(
+                dav, llaves, rutas, uuid_dir=uuid_dir, prog=prog
+            )
+
+        return _ejecutar_en_fondo(oid, tarea)
+    except Exception as ex:
+        registro.error("webdav_iniciar_comprobacion_subida_fallo", exc=ex)
+        return _respuesta(False, "upload_check_failed", str(ex))
+
+
+def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False, delete_skipped: bool = False) -> str:
     sesion = _sesion(session_id)
     dav = sesion["dav"]
     llaves = sesion["llaves"]
@@ -336,12 +548,39 @@ def subir_archivo(session_id: str, local_path: str, verify: bool, target_dir_id:
     uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
 
     def tarea(prog, op_tmp_dir: Path):
-        return nube.subir_archivo(dav, llaves, ruta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir)
+        return _serializar_operacion(
+            session_id,
+            lambda: nube.subir_archivo(
+                dav, llaves, ruta, verificar=verify, prog=prog, uuid_dir=uuid_dir,
+                tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source),
+                eliminar_omitidos=bool(delete_skipped),
+            ),
+        )
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", str(ruta.name))
 
 
-def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str) -> str:
+def subir_archivos(session_id: str, local_paths_json: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False, delete_skipped: bool = False) -> str:
+    sesion = _sesion(session_id)
+    dav = sesion["dav"]
+    llaves = sesion["llaves"]
+    rutas = [Path(p) for p in json.loads(local_paths_json)]
+    uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+
+    def tarea(prog, op_tmp_dir: Path):
+        return _serializar_operacion(
+            session_id,
+            lambda: nube.subir_archivos(
+                dav, llaves, rutas, verificar=verify, prog=prog, uuid_dir=uuid_dir,
+                tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source),
+                eliminar_omitidos=bool(delete_skipped),
+            ),
+        )
+
+    return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", f"{len(rutas)} elemento(s)")
+
+
+def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id: str, op_id: str, delete_source: bool = False, delete_skipped: bool = False) -> str:
     sesion = _sesion(session_id)
     dav = sesion["dav"]
     llaves = sesion["llaves"]
@@ -349,9 +588,76 @@ def subir_carpeta(session_id: str, local_path: str, verify: bool, target_dir_id:
     uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
 
     def tarea(prog, op_tmp_dir: Path):
-        return nube.subir_carpeta(dav, llaves, carpeta, verificar=verify, prog=prog, uuid_dir=uuid_dir, tmp_dir=op_tmp_dir)
+        return _serializar_operacion(
+            session_id,
+            lambda: nube.subir_carpeta(
+                dav, llaves, carpeta, verificar=verify, prog=prog, uuid_dir=uuid_dir,
+                tmp_dir=op_tmp_dir, eliminar_origen=bool(delete_source),
+                eliminar_omitidos=bool(delete_skipped),
+            ),
+        )
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV", str(carpeta.name))
+
+
+def subir_boveda_local_raw(
+    config_json: str,
+    local_vault_path: str,
+    remote_folder: str,
+    private_dir: str,
+    download_dir: str,
+    op_id: str,
+) -> str:
+    try:
+        _configurar_rutas(private_dir, download_dir)
+        cfg = json.loads(config_json)
+        carpeta_remota = (remote_folder or Path(local_vault_path).name or "BovedaLocal").strip()
+        cfg["carpeta"] = carpeta_remota
+        dav = _cliente(json.dumps(cfg, ensure_ascii=False))
+        _validar_acceso(dav)
+        ruta = Path(local_vault_path)
+
+        def tarea(prog, _op_tmp_dir: Path):
+            return nube.subir_boveda_local_raw(dav, ruta, prog=prog)
+
+        return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV (Directo)", carpeta_remota)
+    except Exception as ex:
+        registro.error("subir_boveda_local_raw_fallo", exc=ex)
+        return _respuesta(False, "raw_upload_failed", str(ex))
+
+
+def integrar_boveda_local(
+    cloud_session_id: str,
+    local_session_id: str,
+    target_dir_id: str,
+    root_folder_name: str,
+    op_id: str,
+) -> str:
+    try:
+        sesion = _sesion(cloud_session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        local_path, local_key, local_vid, nodes = local_vault.get_session_info(local_session_id)
+        uuid_dir = target_dir_id if target_dir_id else llaves.root_uuid
+        nombre = (root_folder_name or local_path.name or "BovedaLocal").strip()
+
+        def tarea(prog, _op_tmp_dir: Path):
+            return nube.integrar_boveda_local_en_nube(
+                dav,
+                llaves,
+                local_path,
+                local_key,
+                local_vid,
+                nodes,
+                target_dir_id=uuid_dir,
+                root_folder_name=nombre,
+                prog=prog,
+            )
+
+        return _ejecutar_en_fondo(op_id, tarea, "importacion", "WebDAV (Integrar Local)", nombre)
+    except Exception as ex:
+        registro.error("integrar_boveda_local_fallo", exc=ex)
+        return _respuesta(False, "integrate_local_failed", str(ex))
 
 
 def descargar_seleccion(session_id: str, entries_json: str, output_dir: str, op_id: str) -> str:
@@ -374,7 +680,7 @@ def descargar_seleccion(session_id: str, entries_json: str, output_dir: str, op_
     def tarea(prog, op_tmp_dir: Path):
         return menu.descargar_entradas(dav, llaves, entradas, destino, prog=prog, tmp_dir=op_tmp_dir)
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "exportacion", "WebDAV", str(destino))
 
 
 def descargar_todo(session_id: str, output_dir: str, op_id: str) -> str:
@@ -386,7 +692,7 @@ def descargar_todo(session_id: str, output_dir: str, op_id: str) -> str:
     def tarea(prog, op_tmp_dir: Path):
         return menu.descargar_todo(dav, llaves, destino, prog=prog, tmp_dir=op_tmp_dir)
 
-    return _ejecutar_en_fondo(op_id, tarea)
+    return _ejecutar_en_fondo(op_id, tarea, "exportacion", "WebDAV", str(destino))
 
 
 def borrar_seleccion(session_id: str, entries_json: str) -> str:
@@ -403,14 +709,97 @@ def borrar_seleccion(session_id: str, entries_json: str) -> str:
                 tamano=int(d.get("size") or 0),
                 padre=d.get("parent_id") or llaves.root_uuid,
             )
-            motivo = menu.borrar_entrada(dav, llaves, entrada)
+            motivo = _serializar_operacion(
+                session_id, lambda: menu.borrar_entrada(dav, llaves, entrada)
+            )
             if motivo:
                 fallidos.append({"item": entrada.nombre, "message": motivo})
         if fallidos:
+            registro.aviso("webdav_borrar_parcial", fallidos=len(fallidos))
             return _respuesta(False, "delete_partial", "Algunos elementos no se borraron.", data={"errors": fallidos})
+        registro.info("webdav_borrar_ok")
         return _respuesta(True, "delete_done", data={"errors": []})
     except Exception as ex:
+        registro.error("webdav_borrar_fallo", exc=ex)
         return _respuesta(False, "delete_failed", str(ex))
+
+
+def crear_carpeta(session_id: str, parent_dir_id: str, name: str) -> str:
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        uuid_padre = parent_dir_id or llaves.root_uuid
+        nuevo_id = _serializar_operacion(
+            session_id, lambda: menu.crear_carpeta(dav, llaves, uuid_padre, name)
+        )
+        return _respuesta(True, "folder_created", data={"id": nuevo_id, "name": name.strip()})
+    except Exception as ex:
+        registro.error("webdav_mkdir_fallo", exc=ex, nombre=name)
+        return _respuesta(False, "mkdir_failed", str(ex))
+
+
+def renombrar_entrada(session_id: str, entry_json: str, new_name: str) -> str:
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        d = json.loads(entry_json)
+        entrada = menu.Entrada(
+            nombre=d["name"],
+            es_dir=bool(d["is_directory"]),
+            uuid=d["id"],
+            tamano=int(d.get("size") or 0),
+            padre=d.get("parent_id") or llaves.root_uuid,
+        )
+        _serializar_operacion(
+            session_id, lambda: menu.renombrar_entrada(dav, llaves, entrada, new_name)
+        )
+        return _respuesta(True, "entry_renamed", data={"id": entrada.uuid, "name": new_name.strip()})
+    except Exception as ex:
+        registro.error("webdav_rename_fallo", exc=ex, nuevo_nombre=new_name)
+        return _respuesta(False, "rename_failed", str(ex))
+
+
+def mover_entradas(session_id: str, entries_json: str, target_dir_id: str) -> str:
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        llaves = sesion["llaves"]
+        destino = target_dir_id or llaves.root_uuid
+        fallidos = []
+        movidos = 0
+        for d in json.loads(entries_json):
+            entrada = menu.Entrada(
+                nombre=d["name"],
+                es_dir=bool(d["is_directory"]),
+                uuid=d["id"],
+                tamano=int(d.get("size") or 0),
+                padre=d.get("parent_id") or llaves.root_uuid,
+            )
+            motivo = _serializar_operacion(
+                session_id, lambda: menu.mover_entrada(dav, llaves, entrada, destino)
+            )
+            if motivo:
+                fallidos.append({"item": entrada.nombre, "message": motivo})
+            else:
+                movidos += 1
+        if fallidos:
+            return _respuesta(False, "move_partial", "Algunos elementos no se pudieron mover.", data={"errors": fallidos, "moved": movidos})
+        return _respuesta(True, "move_done", data={"moved": movidos, "errors": []})
+    except Exception as ex:
+        registro.error("webdav_move_fallo", exc=ex, destino=target_dir_id)
+        return _respuesta(False, "move_failed", str(ex))
+
+
+def listar_carpetas(session_id: str) -> str:
+    try:
+        sesion = _sesion(session_id)
+        dirs = menu.listar_todas_carpetas(sesion["dav"], sesion["llaves"])
+        return _respuesta(True, "dirs_listed", data={"dirs": dirs})
+    except Exception as ex:
+        registro.error("webdav_list_dirs_fallo", exc=ex)
+        return _respuesta(False, "list_dirs_failed", str(ex))
 
 
 def cifrar_local(session_id: str, source_path: str, target_path: str, op_id: str) -> str:
@@ -463,8 +852,10 @@ def cambiar_frase(session_id: str, frase_actual: str, frase_nueva: str) -> str:
         sesion = _sesion(session_id)
         dav = sesion["dav"]
         seguridad.cambiar_frase_segura(dav, frase_actual, frase_nueva)
+        registro.info("webdav_cambiar_frase_ok")
         return _respuesta(True, "passphrase_changed", "Frase cambiada exitosamente.")
     except Exception as ex:
+        registro.error("webdav_cambiar_frase_fallo", exc=ex)
         return _respuesta(False, "change_passphrase_failed", f"{type(ex).__name__}: {ex}")
 
 
@@ -473,9 +864,28 @@ def regenerar_clave_recuperacion(session_id: str, frase_actual: str) -> str:
         sesion = _sesion(session_id)
         dav = sesion["dav"]
         nueva_clave = seguridad.regenerar_clave_recuperacion_nube(dav, frase_actual)
+        registro.info("webdav_regenerar_recuperacion_ok")
         return _respuesta(True, "recovery_key_regenerated", data={"recovery_key": nueva_clave})
     except Exception as ex:
+        registro.error("webdav_regenerar_recuperacion_fallo", exc=ex)
         return _respuesta(False, "regenerate_key_failed", f"{type(ex).__name__}: {ex}")
+
+
+def mover_boveda_nube(session_id: str, new_folder: str) -> str:
+    try:
+        sesion = _sesion(session_id)
+        dav = sesion["dav"]
+        nueva = nube.mover_boveda_nube(dav, new_folder)
+        registro.info("webdav_mover_boveda_ok", nueva_carpeta=nueva)
+        return _respuesta(
+            True,
+            "vault_moved",
+            f"Directorio de la bóveda cambiado a «{nueva}» sin volver a cifrar.",
+            data={"folder": nueva},
+        )
+    except Exception as ex:
+        registro.error("webdav_mover_boveda_fallo", exc=ex, destino=new_folder)
+        return _respuesta(False, "move_vault_failed", str(ex))
 
 
 def leer_registro(max_lineas: int = 250) -> str:
@@ -496,9 +906,10 @@ def limpiar_registro() -> str:
 
 def exportar_registro() -> str:
     try:
-        salida = registro.exportar("2.0.0")
+        salida = registro.exportar(getattr(info, "VERSION", "2.0.0"))
         return _respuesta(True, "logs_exported", data={"export_path": str(salida)})
     except Exception as ex:
+        registro.error("exportar_registro_fallo", exc=ex)
         return _respuesta(False, "export_logs_failed", str(ex))
 
 
@@ -515,6 +926,7 @@ def exportar_reporte_boveda(session_id: str) -> str:
         dav = sesion["dav"]
         llaves = sesion["llaves"]
         salida = reporte.volcar_reporte_completo(dav, llaves, formato="arbol")
+        registro.info("webdav_reporte_ok", archivo=str(salida))
         return _respuesta(
             True, "report_exported",
             data={
@@ -524,4 +936,5 @@ def exportar_reporte_boveda(session_id: str) -> str:
             },
         )
     except Exception as ex:
+        registro.error("webdav_reporte_fallo", exc=ex)
         return _respuesta(False, "export_report_failed", f"{type(ex).__name__}: {ex}")

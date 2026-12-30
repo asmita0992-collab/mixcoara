@@ -169,12 +169,14 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
             }
             val sessionId = result.data?.optString("session_id").orEmpty()
             verifiedVaultPassword = passphrase
+            val monitorStarted =
+                MixcoaraForegroundService.startInboxMonitoring(getApplication(), "cloud", sessionId)
             _state.update {
                 it.copy(
                     screen = AppScreen.VAULT,
                     busy = true,
                     sessionId = sessionId,
-                    error = null,
+                    error = if (monitorStarted) null else "La bóveda se abrió, pero no se pudo iniciar su monitor de entrada.",
                     message = "Leyendo la raíz cifrada…",
                 )
             }
@@ -230,6 +232,11 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
             )
         }
         loadRootDirectory(sessionId)
+        if (!MixcoaraForegroundService.startInboxMonitoring(getApplication(), "cloud", sessionId)) {
+            _state.update {
+                it.copy(error = "La bóveda se abrió, pero no se pudo iniciar su monitor de entrada.")
+            }
+        }
     }
 
     fun toggleVaultVisibility() {
@@ -302,7 +309,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     fun editConnection() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let(::closeCloudSession)
         _state.update {
             it.copy(
                 screen = AppScreen.CONNECTION,
@@ -325,7 +332,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     fun lock() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let(::closeCloudSession)
         _state.update {
             it.copy(
                 screen = AppScreen.UNLOCK,
@@ -344,11 +351,16 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     fun retrySelfTest() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let(::closeCloudSession)
         _state.value.let {
             _state.value = MixcoaraUiState(config = it.config)
         }
         runSelfTest()
+    }
+
+    private fun closeCloudSession(sessionId: String) {
+        MixcoaraForegroundService.stopInboxMonitoring(getApplication(), "cloud", sessionId)
+        viewModelScope.launch(Dispatchers.IO) { bridge.close(sessionId) }
     }
 
     private fun loadRootDirectory(sessionId: String) {
@@ -362,6 +374,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
                          error = result.message.ifBlank { "No se pudo leer la bóveda." },
                      )
                  }
+
                  return@launch
              }
             val dirId = result.data?.optString("directory_id").orEmpty()
@@ -408,6 +421,7 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
                                  id = item.getString("id"),
                                  size = item.optLong("size"),
                                  parentId = item.optString("parent_id"),
+                                 mtime = item.optDouble("mtime", 0.0),
                              ),
                          )
                      }
@@ -606,32 +620,168 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(transferSummary = null) }
     }
 
-    fun uploadFile(localPath: String, verify: Boolean) {
-        val sessionId = _state.value.sessionId ?: return
-        val targetDir = currentDirectoryId()
-        executeTransfer(
-            title = "Subiendo archivo",
-            launchCall = { opId ->
-                bridge.uploadFile(sessionId, localPath, verify, targetDir, opId)
-            },
-            onCompleted = { res ->
-                val errorsList = parseErrors(res?.optJSONArray("fallidos"))
-                val summary =
-                    TransferSummary(
-                        title = "Subida de archivo completada",
-                        filesCount = res?.optInt("ok") ?: 1,
-                        foldersCount = 0,
-                        bytesCount = res?.optLong("bytes") ?: 0L,
-                        elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
-                        destination = _state.value.config.folder,
-                        errors = errorsList,
-                    )
-                _state.update { it.copy(transferSummary = summary) }
-            },
-        )
+    fun dismissDuplicatePrompt() {
+        _state.update { it.copy(duplicatePrompt = null) }
     }
 
-    fun uploadPickedFile(uri: Uri, verify: Boolean) {
+    private fun parseSkipped(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        return buildList {
+            for (i in 0 until array.length()) {
+                val v = array.optString(i).trim()
+                if (v.isNotEmpty()) add(v)
+            }
+        }
+    }
+
+    private fun checkExistingBeforeUpload(
+        paths: List<String>,
+        deleteSource: Boolean,
+        onProceed: (deleteSkipped: Boolean) -> Unit,
+    ) {
+        val sessionId = _state.value.sessionId ?: return
+        val targetDir = currentDirectoryId()
+        val opId = UUID.randomUUID().toString()
+        synchronized(localCancellation) {
+            localCancellation.remove(opId)
+        }
+        _state.update {
+            it.copy(
+                activeProgress = TransferProgress(opId = opId, phase = "Mapeando selección"),
+                error = null,
+            )
+        }
+        viewModelScope.launch {
+            var checkData: JSONObject? = null
+            var wasCancelled = false
+            try {
+                val startRes = withContext(Dispatchers.IO) {
+                    val arr = JSONArray()
+                    paths.forEach { p -> arr.put(p) }
+                    runCatching { bridge.startCheckUploadExisting(sessionId, arr.toString(), targetDir, opId) }.getOrNull()
+                }
+                if (startRes == null || !startRes.ok) {
+                    _state.update { it.copy(activeProgress = null) }
+                    onProceed(false)
+                    return@launch
+                }
+                var failures = 0
+                while (isActive) {
+                    val localCanc = synchronized(localCancellation) { localCancellation.remove(opId) }
+                    if (localCanc) {
+                        wasCancelled = true
+                        withContext(Dispatchers.IO) { runCatching { bridge.cancelOperation(opId) } }
+                        break
+                    }
+                    delay(150)
+                    val poll = withContext(Dispatchers.IO) { runCatching { bridge.pollProgress(opId) }.getOrNull() }
+                    if (poll == null || !poll.ok || poll.data == null) {
+                        failures++
+                        if (failures >= 8) break
+                        continue
+                    }
+                    failures = 0
+                    val p = poll.data
+                    val isDone = p.optBoolean("terminado")
+                    val isCanc = p.optBoolean("cancelado")
+                    val phase = p.optString("fase").ifBlank { "Mapeando selección" }
+                    val currentItem = p.optString("actual")
+                    _state.update {
+                        it.copy(
+                            activeProgress = TransferProgress(
+                                opId = opId,
+                                phase = phase,
+                                state = p.optString("estado"),
+                                currentItem = currentItem,
+                                filesDone = p.optInt("archivos_hechos"),
+                                foldersDone = p.optInt("carpetas_hechas"),
+                                elapsedSec = p.optDouble("transcurrido", 0.0),
+                                isCancelled = isCanc,
+                                isFinished = isDone,
+                            ),
+                        )
+                    }
+                    if (isDone) {
+                        wasCancelled = isCanc
+                        if (parseProgressError(p) == null) {
+                            checkData = p.optJSONObject("resultado")
+                        }
+                        break
+                    }
+                }
+            } finally {
+                _state.update { it.copy(activeProgress = null) }
+            }
+            if (wasCancelled) return@launch
+            if (checkData == null) {
+                onProceed(false)
+                return@launch
+            }
+            val existingArr = checkData.optJSONArray("existing")
+            val existingNames = buildList {
+                if (existingArr != null) {
+                    for (i in 0 until existingArr.length()) {
+                        val obj = existingArr.optJSONObject(i)
+                        val label = obj?.optString("rel_path")?.ifBlank { obj.optString("name") }.orEmpty()
+                        if (label.isNotBlank()) add(label)
+                    }
+                }
+            }
+            val newFiles = checkData.optInt("new_files", 0)
+            if (existingNames.isEmpty()) {
+                onProceed(false)
+            } else {
+                _state.update {
+                    it.copy(
+                        duplicatePrompt = DuplicateUploadPrompt(
+                            existingNames = existingNames,
+                            newFiles = newFiles,
+                            deleteSource = deleteSource,
+                            onProceed = onProceed,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun uploadFile(localPath: String, verify: Boolean, deleteSource: Boolean = false) {
+        val sessionId = _state.value.sessionId ?: return
+        val targetDir = currentDirectoryId()
+        checkExistingBeforeUpload(listOf(localPath), deleteSource) { deleteSkipped ->
+            executeTransfer(
+                title = "Subiendo archivo",
+                launchCall = { opId ->
+                    bridge.uploadFile(sessionId, localPath, verify, targetDir, opId, deleteSource, deleteSkipped)
+                },
+                onCompleted = { res ->
+                    val errorsList = parseErrors(res?.optJSONArray("fallidos"))
+                    val skippedList = parseSkipped(res?.optJSONArray("omitidos"))
+                    val summary =
+                        TransferSummary(
+                            title = "Subida de archivo completada",
+                            filesCount = res?.optInt("ok") ?: 0,
+                            foldersCount = 0,
+                            bytesCount = res?.optLong("bytes") ?: 0L,
+                            elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
+                            destination = _state.value.config.folder,
+                            errors = errorsList,
+                            skipped = skippedList,
+                        )
+                    _state.update { it.copy(transferSummary = summary) }
+                },
+            )
+        }
+    }
+
+    fun uploadPickedFile(uri: Uri, verify: Boolean, deleteSource: Boolean = false) {
+        if (storageIsAuthorized()) {
+            val directFile = runCatching { localFilePath(uri) }.getOrNull()
+            if (!directFile.isNullOrBlank()) {
+                uploadFile(directFile, verify, deleteSource)
+                return
+            }
+        }
         val sessionId = _state.value.sessionId ?: return
         val targetDir = currentDirectoryId()
         var stagedFile: File? = null
@@ -639,54 +789,89 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
             title = "Preparando archivo",
             launchCall = { opId ->
                 stagedFile = stageDocumentUri(uri, opId)
-                bridge.uploadFile(sessionId, stagedFile!!.absolutePath, verify, targetDir, opId)
+                bridge.uploadFile(sessionId, stagedFile!!.absolutePath, verify, targetDir, opId, false, false)
             },
             cleanupAfter = { _ ->
                 stagedFile?.parentFile?.let { if (it.exists()) it.deleteRecursively() }
             },
             onCompleted = { res ->
                 val errorsList = parseErrors(res?.optJSONArray("fallidos"))
+                val skippedList = parseSkipped(res?.optJSONArray("omitidos"))
+                if (deleteSource && errorsList.isEmpty() && skippedList.isEmpty()) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching { DocumentFile.fromSingleUri(getApplication(), uri)?.delete() }
+                    }
+                } else if (deleteSource && errorsList.isEmpty() && skippedList.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            duplicatePrompt = DuplicateUploadPrompt(
+                                existingNames = skippedList,
+                                newFiles = 0,
+                                deleteSource = true,
+                                onProceed = { delSkipped ->
+                                    if (delSkipped) {
+                                        viewModelScope.launch(Dispatchers.IO) {
+                                            runCatching { DocumentFile.fromSingleUri(getApplication(), uri)?.delete() }
+                                        }
+                                    }
+                                },
+                            ),
+                        )
+                    }
+                }
                 val summary =
                     TransferSummary(
                         title = "Subida de archivo completada",
-                        filesCount = res?.optInt("ok") ?: 1,
+                        filesCount = res?.optInt("ok") ?: 0,
                         foldersCount = 0,
                         bytesCount = res?.optLong("bytes") ?: 0L,
                         elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
                         destination = _state.value.config.folder,
                         errors = errorsList,
+                        skipped = skippedList,
                     )
                 _state.update { it.copy(transferSummary = summary) }
             },
         )
     }
 
-    fun uploadFolder(localPath: String, verify: Boolean) {
+    fun uploadFolder(localPath: String, verify: Boolean, deleteSource: Boolean = false) {
         val sessionId = _state.value.sessionId ?: return
         val targetDir = currentDirectoryId()
-        executeTransfer(
-            title = "Subiendo carpeta",
-            launchCall = { opId ->
-                bridge.uploadFolder(sessionId, localPath, verify, targetDir, opId)
-            },
-            onCompleted = { res ->
-                val errorsList = parseErrors(res?.optJSONArray("fallidos"))
-                val summary =
-                    TransferSummary(
-                        title = "Subida de carpeta completada",
-                        filesCount = res?.optInt("ok") ?: 0,
-                        foldersCount = res?.optInt("carpetas") ?: 0,
-                        bytesCount = res?.optLong("bytes") ?: 0L,
-                        elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
-                        destination = _state.value.config.folder,
-                        errors = errorsList,
-                    )
-                _state.update { it.copy(transferSummary = summary) }
-            },
-        )
+        checkExistingBeforeUpload(listOf(localPath), deleteSource) { deleteSkipped ->
+            executeTransfer(
+                title = "Subiendo carpeta",
+                launchCall = { opId ->
+                    bridge.uploadFolder(sessionId, localPath, verify, targetDir, opId, deleteSource, deleteSkipped)
+                },
+                onCompleted = { res ->
+                    val errorsList = parseErrors(res?.optJSONArray("fallidos"))
+                    val skippedList = parseSkipped(res?.optJSONArray("omitidos"))
+                    val summary =
+                        TransferSummary(
+                            title = "Subida de carpeta completada",
+                            filesCount = res?.optInt("ok") ?: 0,
+                            foldersCount = res?.optInt("carpetas") ?: 0,
+                            bytesCount = res?.optLong("bytes") ?: 0L,
+                            elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
+                            destination = _state.value.config.folder,
+                            errors = errorsList,
+                            skipped = skippedList,
+                        )
+                    _state.update { it.copy(transferSummary = summary) }
+                },
+            )
+        }
     }
 
-    fun uploadPickedFolder(uri: Uri, verify: Boolean) {
+    fun uploadPickedFolder(uri: Uri, verify: Boolean, deleteSource: Boolean = false) {
+        if (storageIsAuthorized()) {
+            val directFolder = runCatching { localTreePath(uri) }.getOrNull()
+            if (!directFolder.isNullOrBlank()) {
+                uploadFolder(directFolder, verify, deleteSource)
+                return
+            }
+        }
         val sessionId = _state.value.sessionId ?: return
         val targetDir = currentDirectoryId()
         var stagingRoot: File? = null
@@ -697,13 +882,36 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
                 val staged = stageTreeUri(uri, opId)
                 stagingRoot = staged.first
                 stagedFolder = staged.second
-                bridge.uploadFolder(sessionId, stagedFolder!!.absolutePath, verify, targetDir, opId)
+                bridge.uploadFolder(sessionId, stagedFolder!!.absolutePath, verify, targetDir, opId, false, false)
             },
             cleanupAfter = { _ ->
                 stagingRoot?.let { if (it.exists()) it.deleteRecursively() }
             },
             onCompleted = { res ->
                 val errorsList = parseErrors(res?.optJSONArray("fallidos"))
+                val skippedList = parseSkipped(res?.optJSONArray("omitidos"))
+                if (deleteSource && errorsList.isEmpty() && skippedList.isEmpty()) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching { DocumentFile.fromTreeUri(getApplication(), uri)?.delete() }
+                    }
+                } else if (deleteSource && errorsList.isEmpty() && skippedList.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            duplicatePrompt = DuplicateUploadPrompt(
+                                existingNames = skippedList,
+                                newFiles = 0,
+                                deleteSource = true,
+                                onProceed = { delSkipped ->
+                                    if (delSkipped) {
+                                        viewModelScope.launch(Dispatchers.IO) {
+                                            runCatching { DocumentFile.fromTreeUri(getApplication(), uri)?.delete() }
+                                        }
+                                    }
+                                },
+                            ),
+                        )
+                    }
+                }
                 val summary =
                     TransferSummary(
                         title = "Subida de carpeta completada",
@@ -713,6 +921,75 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
                         elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
                         destination = _state.value.config.folder,
                         errors = errorsList,
+                        skipped = skippedList,
+                    )
+                _state.update { it.copy(transferSummary = summary) }
+            },
+        )
+    }
+
+    fun hasSavedWebDavConfig(): Boolean {
+        val c = _state.value.config
+        return c.url.isNotBlank() && c.username.isNotBlank() && c.password.isNotBlank()
+    }
+
+    fun uploadLocalVaultRaw(localVaultPath: String, remoteFolder: String) {
+        val cfg = _state.value.config
+        if (cfg.url.isBlank() || cfg.username.isBlank() || cfg.password.isBlank()) {
+            _state.update { it.copy(error = "Configura primero tu servidor WebDAV en la pestaña «Bóveda».") }
+            return
+        }
+        val dest = remoteFolder.trim().ifBlank { File(localVaultPath).name.ifBlank { "BovedaLocal" } }
+        executeTransfer(
+            title = "Enviando bóveda local (sin recifrar)",
+            launchCall = { opId ->
+                bridge.uploadLocalVaultRaw(cfg, localVaultPath, dest, opId)
+            },
+            onCompleted = { res ->
+                val errorsList = parseErrors(res?.optJSONArray("fallidos"))
+                val skippedList = parseSkipped(res?.optJSONArray("omitidos"))
+                val summary =
+                    TransferSummary(
+                        title = "Bóveda local enviada a la nube",
+                        filesCount = res?.optInt("ok") ?: 0,
+                        foldersCount = res?.optInt("carpetas") ?: 0,
+                        bytesCount = res?.optLong("bytes") ?: 0L,
+                        elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
+                        destination = dest,
+                        errors = errorsList,
+                        skipped = skippedList,
+                    )
+                _state.update { it.copy(transferSummary = summary) }
+            },
+        )
+    }
+
+    fun integrateLocalVault(localSessionId: String, rootFolderName: String) {
+        val cloudSessionId = _state.value.sessionId
+        if (cloudSessionId.isNullOrBlank()) {
+            _state.update { it.copy(error = "Abre primero tu bóveda WebDAV en la pestaña «Bóveda».") }
+            return
+        }
+        val targetDir = currentDirectoryId()
+        val dest = rootFolderName.trim().ifBlank { "BovedaLocal" }
+        executeTransfer(
+            title = "Integrando bóveda local (sin recifrar)",
+            launchCall = { opId ->
+                bridge.integrateLocalVault(cloudSessionId, localSessionId, targetDir, dest, opId)
+            },
+            onCompleted = { res ->
+                val errorsList = parseErrors(res?.optJSONArray("fallidos"))
+                val skippedList = parseSkipped(res?.optJSONArray("omitidos"))
+                val summary =
+                    TransferSummary(
+                        title = "Bóveda local integrada en WebDAV",
+                        filesCount = res?.optInt("ok") ?: 0,
+                        foldersCount = res?.optInt("carpetas") ?: 0,
+                        bytesCount = res?.optLong("bytes") ?: 0L,
+                        elapsedSec = res?.optDouble("segundos", 0.0) ?: 0.0,
+                        destination = dest,
+                        errors = errorsList,
+                        skipped = skippedList,
                     )
                 _state.update { it.copy(transferSummary = summary) }
             },
@@ -748,6 +1025,104 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
                     errores.isNotEmpty() -> errores.joinToString("\n")
                     else -> null
                 }
+            _state.update { it.copy(selectedEntryIds = emptySet(), error = error) }
+            loadDirectory(sessionId, currentDirectoryId())
+        }
+    }
+
+    fun createFolder(name: String) {
+        val sessionId = _state.value.sessionId ?: return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true, error = null, message = "Creando carpeta…") }
+            val result = withContext(Dispatchers.IO) {
+                bridge.createFolder(sessionId, currentDirectoryId(), trimmed)
+            }
+            if (!result.ok) {
+                _state.update { it.copy(busy = false, error = result.message.ifBlank { "No se pudo crear la carpeta." }) }
+                return@launch
+            }
+            loadDirectory(sessionId, currentDirectoryId())
+        }
+    }
+
+    fun renameSelected(newName: String) {
+        val sessionId = _state.value.sessionId ?: return
+        val selected = _state.value.entries.filter { _state.value.selectedEntryIds.contains(it.id) }
+        if (selected.size != 1) return
+        val entry = selected.first()
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val obj = JSONObject()
+            .put("name", entry.name)
+            .put("is_directory", entry.isDirectory)
+            .put("id", entry.id)
+            .put("size", entry.size)
+            .put("parent_id", entry.parentId)
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true, error = null, message = "Renombrando…") }
+            val result = withContext(Dispatchers.IO) {
+                bridge.renameEntry(sessionId, obj.toString(), trimmed)
+            }
+            if (!result.ok) {
+                _state.update { it.copy(busy = false, error = result.message.ifBlank { "No se pudo renombrar." }) }
+                return@launch
+            }
+            _state.update { it.copy(selectedEntryIds = emptySet()) }
+            loadDirectory(sessionId, currentDirectoryId())
+        }
+    }
+
+    fun loadFoldersForMove(onLoaded: (List<Pair<String, String>>) -> Unit) {
+        val sessionId = _state.value.sessionId ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true, error = null, message = "Leyendo carpetas…") }
+            val result = withContext(Dispatchers.IO) { bridge.listFolders(sessionId) }
+            _state.update { it.copy(busy = false) }
+            if (!result.ok) {
+                _state.update { it.copy(error = result.message.ifBlank { "No se pudieron listar las carpetas." }) }
+                return@launch
+            }
+            val arr = result.data?.optJSONArray("dirs")
+            val dirs = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val d = arr.getJSONObject(i)
+                        add(d.getString("id") to d.getString("path"))
+                    }
+                }
+            }
+            onLoaded(dirs)
+        }
+    }
+
+    fun moveSelected(targetDirId: String) {
+        val sessionId = _state.value.sessionId ?: return
+        val selected = _state.value.entries.filter { _state.value.selectedEntryIds.contains(it.id) }
+        if (selected.isEmpty()) return
+        val array = JSONArray()
+        for (entry in selected) {
+            array.put(
+                JSONObject()
+                    .put("name", entry.name)
+                    .put("is_directory", entry.isDirectory)
+                    .put("id", entry.id)
+                    .put("size", entry.size)
+                    .put("parent_id", entry.parentId),
+            )
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true, error = null, message = "Moviendo selección…") }
+            val result = withContext(Dispatchers.IO) {
+                bridge.moveEntries(sessionId, array.toString(), targetDirId)
+            }
+            val errores = parseErrors(result.data?.optJSONArray("errors"))
+            val error = when {
+                !result.ok -> result.message.ifBlank { "No se pudo mover la selección." }
+                errores.isNotEmpty() -> errores.joinToString("\n")
+                else -> null
+            }
             _state.update { it.copy(selectedEntryIds = emptySet(), error = error) }
             loadDirectory(sessionId, currentDirectoryId())
         }
@@ -1077,6 +1452,53 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun moveCloudVault(newFolder: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        val current = _state.value
+        val sid = current.sessionId ?: return
+        if (current.busy) return
+        val clean = newFolder.trim()
+        if (clean.isEmpty()) {
+            _state.update { it.copy(error = "Escribe el nuevo directorio en la nube.") }
+            return
+        }
+        _state.update {
+            it.copy(
+                busy = true,
+                error = null,
+                message = "Moviendo directorio de la bóveda en la nube (sin recifrar)…",
+            )
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { bridge.moveCloudVault(sid, clean) }
+            if (res.ok) {
+                val movedFolder = res.data?.optString("folder").orEmpty().ifBlank { clean }
+                val oldConfig = _state.value.config
+                VaultBiometrics.remove(getApplication(), VaultBiometrics.cloudScope(oldConfig))
+                val updatedConfig = oldConfig.copy(folder = movedFolder)
+                store.save(updatedConfig)
+                val updatedCrumbs =
+                    _state.value.breadcrumbs.mapIndexed { index, node ->
+                        if (index == 0) node.copy(name = movedFolder) else node
+                    }
+                _state.update {
+                    it.copy(
+                        config = updatedConfig,
+                        breadcrumbs = updatedCrumbs,
+                        biometricEnabled = false,
+                        busy = false,
+                        error = null,
+                        message = "Directorio de la bóveda cambiado a «$movedFolder» sin volver a cifrar.",
+                    )
+                }
+                onDone(true, movedFolder)
+            } else {
+                val err = res.message.ifBlank { "No se pudo cambiar el directorio de la bóveda en la nube." }
+                _state.update { it.copy(busy = false, error = err) }
+                onDone(false, err)
+            }
+        }
+    }
+
     private fun parseErrors(array: JSONArray?): List<String> =
         buildList {
             if (array != null) {
@@ -1128,43 +1550,93 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
         val rootName = safeSegment(tree.name ?: "carpeta")
         val stagingRoot = operationStagingDir(opId)
         val destinationRoot = File(stagingRoot, rootName)
-        var copiedFiles = 0
+        if (!destinationRoot.mkdirs()) {
+            throw IOException("No se pudo preparar el directorio temporal para la carpeta.")
+        }
 
-        fun copyNode(node: DocumentFile, destination: File) {
+        val resolver = getApplication<Application>().contentResolver
+        val dirStack = ArrayDeque<Pair<DocumentFile, File>>()
+        dirStack.addLast(tree to destinationRoot)
+        val mappedFiles = mutableListOf<Triple<DocumentFile, File, String>>()
+        var mappedDirs = 1
+
+        // Fase 1: mapeo iterativo ligero sin recursión profunda
+        while (dirStack.isNotEmpty()) {
             ensureNotCancelled(opId)
-            val name = safeSegment(node.name ?: "sin_nombre")
-            if (node.isDirectory) {
-                val folder = File(destination, name)
-                if (!folder.exists() && !folder.mkdirs()) {
-                    throw IOException("No se pudo crear carpeta temporal: ${folder.absolutePath}")
+            val (curNode, curDest) = dirStack.removeLast()
+            val children = curNode.listFiles().sortedBy { (it.name ?: "").lowercase() }
+            val subDirs = mutableListOf<Pair<DocumentFile, File>>()
+            for (child in children) {
+                ensureNotCancelled(opId)
+                val rawName = child.name ?: continue
+                if (rawName.startsWith(".")) continue
+                val cleanName = safeSegment(rawName)
+                if (child.isDirectory) {
+                    val subFolder = File(curDest, cleanName)
+                    if (!subFolder.exists() && !subFolder.mkdirs()) {
+                        throw IOException("No se pudo crear carpeta temporal: ${subFolder.absolutePath}")
+                    }
+                    mappedDirs++
+                    subDirs.add(child to subFolder)
+                } else if (child.isFile) {
+                    mappedFiles.add(Triple(child, File(curDest, cleanName), cleanName))
                 }
-                node.listFiles().forEach { copyNode(it, folder) }
-            } else if (node.isFile) {
-                val resolver = getApplication<Application>().contentResolver
+                val seen = mappedFiles.size + mappedDirs
+                if (seen == 1 || seen % 50 == 0) {
+                    val batchMap = ((seen - 1) / 50) + 1
+                    _state.update {
+                        it.copy(
+                            activeProgress =
+                                it.activeProgress?.copy(
+                                    phase = "Mapeando carpeta",
+                                    state = "lote $batchMap (${mappedFiles.size} arch, $mappedDirs carp)",
+                                    currentItem = cleanName,
+                                    filesDone = mappedFiles.size,
+                                    foldersDone = mappedDirs,
+                                ),
+                        )
+                    }
+                    if (seen % 50 == 0) Thread.sleep(2)
+                }
+            }
+            for (i in subDirs.indices.reversed()) {
+                dirStack.addLast(subDirs[i])
+            }
+        }
+
+        if (mappedFiles.isEmpty() && mappedDirs <= 1) {
+            throw IOException("La carpeta seleccionada está vacía.")
+        }
+
+        // Fase 2: preparación en lotes de 50 archivos
+        val batchSize = 50
+        val totalBatches = ((mappedFiles.size + batchSize - 1) / batchSize).coerceAtLeast(1)
+        var copiedFiles = 0
+        for (offset in mappedFiles.indices step batchSize) {
+            ensureNotCancelled(opId)
+            val end = (offset + batchSize).coerceAtMost(mappedFiles.size)
+            val batchNum = (offset / batchSize) + 1
+            for (idx in offset until end) {
+                ensureNotCancelled(opId)
+                val (fileNode, outFile, cleanName) = mappedFiles[idx]
                 _state.update {
                     it.copy(
                         activeProgress =
                             it.activeProgress?.copy(
                                 phase = "Preparando carpeta",
-                                state = "copiando",
-                                currentItem = name,
+                                state = "copiando lote $batchNum/$totalBatches",
+                                currentItem = cleanName,
+                                filesDone = copiedFiles,
+                                filesTotal = mappedFiles.size,
                             ),
                     )
                 }
-                val outFile = File(destination, name)
-                resolver.openInputStream(node.uri)?.use { input ->
+                resolver.openInputStream(fileNode.uri)?.use { input ->
                     FileOutputStream(outFile).use { output -> input.copyTo(output) }
-                } ?: throw IOException("No se pudo leer: $name")
+                } ?: throw IOException("No se pudo leer: $cleanName")
                 copiedFiles++
             }
-        }
-
-        if (!destinationRoot.mkdirs()) {
-            throw IOException("No se pudo preparar el directorio temporal para la carpeta.")
-        }
-        tree.listFiles().forEach { copyNode(it, destinationRoot) }
-        if (copiedFiles == 0) {
-            throw IOException("La carpeta seleccionada está vacía.")
+            Thread.sleep(3)
         }
         return stagingRoot to destinationRoot
     }
@@ -1199,7 +1671,11 @@ class MixcoaraViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         verifiedVaultPassword = null
-        _state.value.sessionId?.let(bridge::close)
+        _state.value.sessionId?.let { sessionId ->
+            if (!MixcoaraForegroundService.isMonitoring("cloud", sessionId)) {
+                Thread { runCatching { bridge.close(sessionId) } }.start()
+            }
+        }
         super.onCleared()
     }
 }

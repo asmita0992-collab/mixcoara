@@ -5,7 +5,7 @@ mixcoara_info.py - Versión, descripción de la app y registro de cambios.
 Para publicar una versión nueva: sube VERSION y agrega un bloque ARRIBA de CAMBIOS.
 """
 
-VERSION = "2.7.0"
+VERSION = "3.2.5"
 
 DESCRIPCION = [
     ("¿Qué es Mixcoara?",
@@ -54,6 +54,12 @@ DESCRIPCION = [
      "• Acceso biométrico: guarda la frase en el Keystore de Android y la libera solo con tu huella "
      "o rostro. Si cambias la frase, se actualiza sola."),
 
+    ("Entrada automática",
+     "Al abrir una bóveda, Mixcoara vigila su carpeta de entrada. Importa archivos y carpetas "
+     "colocados directamente allí después de cinco minutos continuos sin cambios; conserva la "
+     "estructura interna de cada carpeta y elimina el original solo tras confirmar la importación. "
+     "Durante la espera, los archivos permanecen en claro."),
+
     ("Segundo plano y avisos",
      "Para transferencias pesadas, la app pide ignorar la optimización de batería, permiso de "
      "notificaciones y permiso de superposición. Mientras trabaja muestra una notificación fija "
@@ -93,6 +99,93 @@ DESCRIPCION = [
 
 # El más reciente primero. Formato: (versión, fecha, [cambios])
 CAMBIOS = [
+    ("3.2.5", "30-12-2026", [
+        "Entrada automática para bóvedas locales y WebDAV: importa archivos y carpetas colocados directamente en la carpeta vigilada después de cinco minutos continuos sin cambios, conservando la estructura interna y eliminando el original solo tras confirmar la importación.",
+        "La vigilancia detecta cambios en cualquier nivel de las carpetas; si el elemento cambia durante la importación, falla o contiene elementos omitidos, conserva el original.",
+    ]),
+    ("3.2.0", "25-12-2026", [
+        "Mapeo ligero y procesamiento progresivo en lotes de 50 archivos para carpetas con muchos archivos o subcarpetas (Windows y Android, bóvedas locales y WebDAV): "
+        "recorrido iterativo sin recursión profunda (os.scandir), lectura diferida de metadatos por lote y cifrado/subida/exportación en lotes de 50 archivos.",
+        "Bóvedas locales: guardado incremental atómico del índice cifrado (index.gcm) al completar cada lote de 50 archivos y búsqueda de duplicados en tiempo O(1) sin bloquear el candado global.",
+        "WebDAV: caché PROPFIND por carpeta remota (evitando miles de peticiones HEAD por archivo), cola acotada por lote de 50 archivos, límite de memoria en partes multipart y cancelación inmediata.",
+        "Revisión previa asíncrona y cancelable con progreso en vivo (archivos y carpetas mapeados) al seleccionar carpetas grandes en Windows y Android.",
+        "Windows: renderizado progresivo no bloqueante en lotes de 50 elementos en los exploradores, selectores múltiples y selector de subcarpetas (con filtro rápido) para evitar que el programa se trabe o deje de responder.",
+        "Android: acceso directo al almacenamiento interno al seleccionar carpetas para WebDAV sin copiar todo el directorio a temporales antes de iniciar, y respaldo SAF iterativo en lotes de 50 archivos.",
+        "Windows: corregida condición de carrera en la ventana «Mapeando selección…» (re-entrancia durante la creación del diálogo CTkToplevel en CustomTkinter y liberación atómica de estado/foco) que podía dejarla abierta y bloqueando la interfaz tras completarse la importación o subida.",
+    ]),
+    ("3.1.1", "24-12-2026", [
+        "Importación y subida resiliente ante elementos ya existentes (Windows y Android, bóvedas locales y WebDAV): "
+        "antes de iniciar se revisan los duplicados, se informa cuáles ya existen y se omiten sin detener ni cancelar el resto de la operación, "
+        "fusionando carpetas existentes de forma segura.",
+        "Confirmación explícita al destruir originales cuando existen duplicados: si la casilla de destruir originales está activada, "
+        "la app pregunta si también se deben eliminar los originales de los elementos omitidos o conservarlos.",
+        "Windows: corregido el diseño del cuadro de diálogo «Elementos ya existentes» (y resumen de operaciones) para reservar primero la barra inferior de botones, "
+        "evitando que el listado oculte las opciones de continuar, destruir existentes o cancelar.",
+        "Windows: corregido bloqueo total de la interfaz al abrir «Elementos ya existentes» en subidas/importaciones (local y WebDAV) causado por doble llamada a resizable() en CustomTkinter (ventana oculta con grab_set activo), y corregida la verificación GCM post-subida de archivo individual.",
+        "Envío de bóveda local a la nube sin volver a cifrar los archivos (Windows y Android), con selector para elegir entre dos modos: "
+        "(1) subir la bóveda local tal cual a WebDAV como respaldo directo incremental (omitiendo blobs .gcm ya subidos y conservando su propia contraseña), "
+        "o (2) integrar los archivos ya cifrados dentro de la bóveda WebDAV abierta (local.gcm + local.key.gcm) para explorarlos y descargarlos directamente desde WebDAV.",
+        "Soporte completo en listado, descarga, restauración y reportes de bóveda WebDAV para archivos integrados desde bóvedas locales (local.gcm), "
+        "además de mostrar el detalle de elementos omitidos en los resúmenes de transferencia.",
+        "Cambio de directorio de una bóveda cifrada sin volver a cifrar los archivos (Windows y Android, tanto local como en la nube WebDAV): "
+        "desde Configuración se puede mover o renombrar la carpeta raíz de la bóveda local (instantáneo en la misma unidad o copia verificada + limpieza si cambia de unidad) "
+        "y mover el directorio raíz de la bóveda en WebDAV mediante MOVE (con respaldo COPY+DELETE y soporte de rutas anidadas), actualizando automáticamente la conexión guardada y la lista de recientes.",
+        "Windows: ventana modal de progreso en vivo al mover una bóveda local (sin recifrar) y telemetría ampliada en operaciones locales, mostrando etapa actual, archivo en curso, porcentaje, bytes copiados/totales, velocidad, tiempo restante estimado (ETA), tiempo transcurrido y cancelación segura.",
+    ]),
+    ("3.1.0", "24-12-2026", [
+        "Administrador de archivos integrado en bóvedas locales y WebDAV (Windows y Android): "
+        "creación de carpetas nuevas, renombrado, movimiento instantáneo entre carpetas (sin recifrar ni volver a subir) "
+        "y borrado de elementos también en bóvedas locales.",
+        "Barra de búsqueda en Windows y Android tanto en bóveda local (búsqueda en toda la bóveda con ruta relativa) "
+        "como en WebDAV (filtrado instantáneo en la carpeta actual).",
+        "Opción (casilla) en Windows y Android para destruir/eliminar los archivos o carpetas originales "
+        "únicamente tras confirmarse que el cifrado o subida finalizó sin errores.",
+        "Preservación de la fecha más antigua en archivos de audio y vídeo (mixcoara_fechas.py): combina fechas del sistema, "
+        "exiftool (si está disponible) y lectura nativa del átomo mvhd en MP4/MOV/M4A/3GP, conservando y restaurando "
+        "las fechas originales al cifrar, subir, descargar y exportar.",
+        "Metadatos visibles unificados en Windows y Android (Local y WebDAV): tamaño legible (KB/MB/GB) y fecha/hora "
+        "del archivo en formato DD/MM/AAAA HH:MM.",
+        "Reporte de bóveda (.txt) habilitado también para bóvedas locales desde Configuración → Bóvedas locales "
+        "en Windows y Android (guardado en Descargas/Mixcoara/reportes/boveda_local_*.txt).",
+        "Bitácora técnica completa: ahora registra también todas las operaciones e incidentes de bóvedas locales, "
+        "errores de puente WebDAV, Windows Hello y callbacks de interfaz con traceback y códigos de error.",
+        "Windows: al activar Windows Hello o PIN desde una bóveda ya desbloqueada ya no vuelve a pedir la contraseña "
+        "maestra; además, al desbloquear una bóveda ofrece automáticamente activar Windows Hello (como la biometría en Android).",
+        "Windows: build_exe.ps1 limpia automáticamente desktop-app\\build\\Mixcoara al compilar y elimina la carpeta "
+        "desempaquetada desktop-app\\dist\\Mixcoara (_internal) una vez generado el instalador Mixcoara-Setup-X.Y.Z.exe.",
+        "Cada importación o exportación (bóveda local y WebDAV) genera un reporte TXT en "
+        "Descargas/Mixcoara/reportes/operaciones/ con el detalle de cada elemento, totales y duración, sin secretos.",
+        "Windows: la carpeta de Descargas ahora es la real del sistema (también si está redirigida a OneDrive) "
+        "y usa la misma estructura que Android: Descifrados, reportes y .temporales.",
+        "Windows: tras cada operación se muestra «Reporte guardado» con botón para abrirlo.",
+        "Windows: nuevo desbloqueo rápido opcional por bóveda (nube y local) con Windows Hello o PIN de la app "
+        "(6 a 12 dígitos, se borra tras 5 fallos), cifrado con AES-GCM + DPAPI e invalidado automáticamente al "
+        "cambiar contraseña o regenerar la clave de recuperación; la contraseña maestra siempre funciona.",
+        "Windows: nuevo instalador .exe con Inno Setup 6 (Mixcoara-Setup-X.Y.Z.exe) integrado en build_exe.ps1, "
+        "con información de versión en el ejecutable, firma opcional con signtool y conservación de datos al desinstalar.",
+    ]),
+    ("3.0.0", "2026-12-24", [
+        "Nueva aplicación de escritorio para Windows (Mixcoara.exe) con interfaz ligera en CustomTkinter "
+        "que reutiliza directamente el mismo motor criptográfico Python de Android, garantizando "
+        "compatibilidad total con bóvedas WebDAV, bóvedas locales (MIXCOARA-DIRECTORY-1) y archivos .mixcoara.",
+        "Paridad completa de las 5 pestañas en Windows: Bóveda (WebDAV), Local, Configuración, Bitácora "
+        "y Acerca de, además de la pantalla de Inicio para elegir entre modo local sin conexión o conexión a la nube.",
+        "Los 8 temas visuales oficiales (Mixcoara, Mixco noche, Mixco día, Mixco oscuridad, Mixco esmeralda, "
+        "Mixco ámbar, Mixco violeta y Mixco grafito) disponibles en Windows con cambio instantáneo y guardado automático.",
+        "Credenciales WebDAV en Windows cifradas con Windows DPAPI (CryptProtectData) ligadas al perfil local "
+        "del usuario, y opción para evitar la suspensión del equipo durante transferencias largas mediante "
+        "SetThreadExecutionState.",
+        "Ajustes de compatibilidad en el núcleo compartido para Windows: detección real de plataforma en "
+        "es_android() y sanitización automática de caracteres y nombres reservados inválidos de Windows al "
+        "descargar o exportar archivos creados desde Android.",
+        "Empaquetado portable con PyInstaller (Mixcoara.spec y build_exe.ps1) con ícono oficial, recursos "
+        "integrados y entorno virtual aislado.",
+        "Importación y subida de varios archivos a la vez en Windows, además de las opciones de un solo archivo "
+        "o carpeta completa, tanto en bóvedas locales (MIXCOARA-DIRECTORY-1) como en la bóveda WebDAV (con "
+        "validación GCM opcional, detección de nombres duplicados y soporte para añadir archivos desde distintas carpetas).",
+        "Corrección en Windows tras finalizar transferencias WebDAV para refrescar correctamente la interfaz "
+        "y permitir operaciones consecutivas.",
+    ]),
     ("2.7.0", "2026-11-19", [
         "Nuevo reporte de bóveda exportable a .txt desde Configuración → Bóveda en la nube: "
         "incluye el árbol de carpetas y una tabla UUID → ruta lógica de todo lo que hay en la nube, "

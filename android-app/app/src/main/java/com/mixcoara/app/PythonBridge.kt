@@ -33,14 +33,31 @@ class PythonBridge(context: Context) {
     fun list(sessionId: String, directoryId: String = ""): BridgeResult =
         invoke("listar", sessionId, directoryId)
 
+    fun checkUploadExisting(
+        sessionId: String,
+        localPathsJson: String,
+        targetDirId: String = "",
+    ): BridgeResult =
+        invoke("comprobar_existentes_subida", sessionId, localPathsJson, targetDirId)
+
+    fun startCheckUploadExisting(
+        sessionId: String,
+        localPathsJson: String,
+        targetDirId: String = "",
+        opId: String = "",
+    ): BridgeResult =
+        invoke("iniciar_comprobacion_subida", sessionId, localPathsJson, targetDirId, opId)
+
     fun uploadFile(
         sessionId: String,
         localPath: String,
         verify: Boolean,
         targetDirId: String,
         opId: String,
+        deleteSource: Boolean = false,
+        deleteSkipped: Boolean = false,
     ): BridgeResult =
-        invoke("subir_archivo", sessionId, localPath, verify, targetDirId, opId)
+        invoke("subir_archivo", sessionId, localPath, verify, targetDirId, opId, deleteSource, deleteSkipped)
 
     fun uploadFolder(
         sessionId: String,
@@ -48,8 +65,27 @@ class PythonBridge(context: Context) {
         verify: Boolean,
         targetDirId: String,
         opId: String,
+        deleteSource: Boolean = false,
+        deleteSkipped: Boolean = false,
     ): BridgeResult =
-        invoke("subir_carpeta", sessionId, localPath, verify, targetDirId, opId)
+        invoke("subir_carpeta", sessionId, localPath, verify, targetDirId, opId, deleteSource, deleteSkipped)
+
+    fun uploadLocalVaultRaw(
+        config: VaultConfig,
+        localVaultPath: String,
+        remoteFolder: String,
+        opId: String,
+    ): BridgeResult =
+        invoke("subir_boveda_local_raw", config.toJson(), localVaultPath, remoteFolder, privateDir, downloadDir, opId)
+
+    fun integrateLocalVault(
+        cloudSessionId: String,
+        localSessionId: String,
+        targetDirId: String,
+        rootFolderName: String,
+        opId: String,
+    ): BridgeResult =
+        invoke("integrar_boveda_local", cloudSessionId, localSessionId, targetDirId, rootFolderName, opId)
 
     fun downloadSelection(
         sessionId: String,
@@ -61,6 +97,18 @@ class PythonBridge(context: Context) {
 
     fun deleteSelection(sessionId: String, entriesJson: String): BridgeResult =
         invoke("borrar_seleccion", sessionId, entriesJson)
+
+    fun createFolder(sessionId: String, parentDirId: String, name: String): BridgeResult =
+        invoke("crear_carpeta", sessionId, parentDirId, name)
+
+    fun renameEntry(sessionId: String, entryJson: String, newName: String): BridgeResult =
+        invoke("renombrar_entrada", sessionId, entryJson, newName)
+
+    fun moveEntries(sessionId: String, entriesJson: String, targetDirId: String): BridgeResult =
+        invoke("mover_entradas", sessionId, entriesJson, targetDirId)
+
+    fun listFolders(sessionId: String): BridgeResult =
+        invoke("listar_carpetas", sessionId)
 
     fun downloadAll(sessionId: String, outputDir: String, opId: String): BridgeResult =
         invoke("descargar_todo", sessionId, outputDir, opId)
@@ -97,6 +145,9 @@ class PythonBridge(context: Context) {
     fun regenerateRecoveryKey(sessionId: String, currentPassphrase: String): BridgeResult =
         invoke("regenerar_clave_recuperacion", sessionId, currentPassphrase)
 
+    fun moveCloudVault(sessionId: String, newFolder: String): BridgeResult =
+        invoke("mover_boveda_nube", sessionId, newFolder)
+
     fun readLogs(maxLines: Int = 250): BridgeResult =
         invoke("leer_registro", maxLines)
 
@@ -112,6 +163,15 @@ class PythonBridge(context: Context) {
     fun close(sessionId: String) {
         invoke("cerrar_sesion", sessionId)
     }
+
+    fun closeLocalSession(sessionId: String): BridgeResult =
+        invoke("cerrar_boveda_local", sessionId)
+
+    fun startInboxMonitor(mode: String, sessionId: String): BridgeResult =
+        invoke("iniciar_monitor_entrada", mode, sessionId, downloadDir)
+
+    fun stopInboxMonitor(mode: String, sessionId: String): BridgeResult =
+        invoke("detener_monitor_entrada", mode, sessionId)
 
     private fun invoke(name: String, vararg args: Any): BridgeResult {
         val raw = module.callAttr(name, *args).toString()
