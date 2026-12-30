@@ -152,8 +152,7 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             try {
                 MixcoaraForegroundService.stopInboxMonitoring(getApplication(), "local", sid)
-                val result = withContext(Dispatchers.IO) { bridge.closeLocalSession(sid) }
-                if (!result.ok) error(result.message.ifBlank { "No se pudo detener el monitor de entrada." })
+                withContext(Dispatchers.IO) { call("close", JSONObject().put("sid", sid)) }
                 verifiedPassword = null
                 mutable.value = LocalDirectoryState()
                 after()
@@ -569,7 +568,7 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
                     val done = runCatching { call("poll", JSONObject().put("oid", oid)).optBoolean("finished") }.getOrDefault(true)
                     if (done) {
                         if (sid.isNotBlank() && !MixcoaraForegroundService.isMonitoring("local", sid)) {
-                            runCatching { bridge.closeLocalSession(sid) }
+                            runCatching { call("close", JSONObject().put("sid", sid)) }
                         }
                         return@Thread
                     }
@@ -579,7 +578,7 @@ class LocalDirectoryViewModel(application: Application) : AndroidViewModel(appli
                 sid.isNotBlank() &&
                 !MixcoaraForegroundService.isMonitoring("local", sid)
             ) {
-                runCatching { bridge.closeLocalSession(sid) }
+                runCatching { call("close", JSONObject().put("sid", sid)) }
             }
         }.start()
         super.onCleared()
